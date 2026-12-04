@@ -1,0 +1,15 @@
+# build output
+*.exe
+*.zip
+*.pdb
+
+# IDE
+.vs/
+*.user
+*.suo
+.idea/
+
+# local
+dist/
+bin/
+obj/

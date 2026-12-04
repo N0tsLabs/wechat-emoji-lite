@@ -1,0 +1,2323 @@
+// 微信表情导出 · 轻量版
+// 单文件 WinForms 程序，依赖 Windows 自带的 .NET Framework 4.x 与 winsqlite3.dll。
+// 编译：csc /target:winexe /optimize+ WeChatEmojiLite.cs
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace WeChatEmojiLite
+{
+    // ==================== 数据模型 ====================
+
+    class EmojiItem
+    {
+        public string Md5 = "";
+        public string Caption = "";
+        public byte[] Data;
+        public byte[] PreviewData;
+        public int Sort;
+        public bool Selected = true;
+        public Image _preview;
+
+        public string Ext
+        {
+            get
+            {
+                if (Data == null || Data.Length < 4) return "bin";
+                if (Data[0] == 'G' && Data[1] == 'I' && Data[2] == 'F') return "gif";
+                if (Data[0] == 0x89 && Data[1] == 0x50 && Data[2] == 0x4E) return "png";
+                if (Data[0] == 0xFF && Data[1] == 0xD8) return "jpg";
+                if (Data[0] == 'w' && Data[1] == 'x' && Data[2] == 'g' && Data[3] == 'f') return "wxgf";
+                return "bin";
+            }
+        }
+
+        public Image GetPreview()
+        {
+            if (_preview == null)
+            {
+                if (Data != null) _preview = ImageUtil.FirstFrame(Data);
+                if (_preview == null && PreviewData != null) _preview = ImageUtil.FirstFrame(PreviewData);
+            }
+            return _preview;
+        }
+    }
+
+    class EmojiPack
+    {
+        public string Name = "";
+        public string Subtitle = "";
+        public bool IsMine;
+        public long Order;
+        public List<EmojiItem> Items = new List<EmojiItem>();
+        public Image _preview;
+
+        public int SelectedCount
+        {
+            get
+            {
+                int n = 0;
+                for (int i = 0; i < Items.Count; i++) if (Items[i].Selected) n++;
+                return n;
+            }
+        }
+
+        public Image GetPreview()
+        {
+            if (_preview == null && Items.Count > 0)
+                _preview = Items[0].GetPreview();
+            return _preview;
+        }
+    }
+
+    class ScanResult
+    {
+        public string Account = "";
+        public List<EmojiPack> Packs = new List<EmojiPack>();
+        public int MineCount;
+    }
+
+    // ==================== Win32 ====================
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MBI
+    {
+        public ulong BaseAddress;
+        public ulong AllocationBase;
+        public uint AllocationProtect;
+        public uint Pad1;
+        public ulong RegionSize;
+        public uint State;
+        public uint Protect;
+        public uint Type;
+        public uint Pad2;
+    }
+
+    static class Native
+    {
+        public const uint MEM_COMMIT = 0x1000;
+        public static readonly uint[] Readable = { 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80 };
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool ReadProcessMemory(IntPtr h, UIntPtr addr, byte[] buffer, UIntPtr size, out UIntPtr read);
+
+        [DllImport("kernel32.dll")]
+        public static extern UIntPtr VirtualQueryEx(IntPtr h, UIntPtr addr, out MBI mbi, UIntPtr len);
+
+        [DllImport("kernel32.dll")]
+        public static extern bool CloseHandle(IntPtr h);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetProcessDPIAware();
+
+        public static bool ReadableProtect(uint p)
+        {
+            for (int i = 0; i < Readable.Length; i++) if (Readable[i] == p) return true;
+            return false;
+        }
+
+        public static List<ulong[]> Regions(IntPtr h)
+        {
+            var regs = new List<ulong[]>();
+            ulong addr = 0;
+            while (addr < 0x7FFFFFFFFFFFUL)
+            {
+                MBI mbi;
+                if (VirtualQueryEx(h, (UIntPtr)addr, out mbi, (UIntPtr)Marshal.SizeOf(typeof(MBI))) == UIntPtr.Zero)
+                    break;
+                if (mbi.State == MEM_COMMIT && ReadableProtect(mbi.Protect) && mbi.RegionSize > 0 && mbi.RegionSize < 200UL * 1024 * 1024)
+                    regs.Add(new ulong[] { mbi.BaseAddress, mbi.RegionSize });
+                ulong next = mbi.BaseAddress + mbi.RegionSize;
+                if (next <= addr) break;
+                addr = next;
+            }
+            return regs;
+        }
+
+        public static byte[] Read(IntPtr h, ulong addr, int size)
+        {
+            if (size <= 0) return null;
+            byte[] buf = new byte[size];
+            UIntPtr read;
+            if (!ReadProcessMemory(h, (UIntPtr)addr, buf, (UIntPtr)size, out read))
+                return null;
+            int n = (int)read.ToUInt64();
+            if (n <= 0) return null;
+            if (n == size) return buf;
+            byte[] cut = new byte[n];
+            Buffer.BlockCopy(buf, 0, cut, 0, n);
+            return cut;
+        }
+    }
+
+    // ==================== 图片 ====================
+
+    static class ImageUtil
+    {
+        public static Image FirstFrame(byte[] data)
+        {
+            try
+            {
+                using (var ms = new MemoryStream(data))
+                using (var img = Image.FromStream(ms))
+                {
+                    try
+                    {
+                        int frames = img.GetFrameCount(System.Drawing.Imaging.FrameDimension.Time);
+                        if (frames > 1) img.SelectActiveFrame(System.Drawing.Imaging.FrameDimension.Time, frames / 3);
+                    }
+                    catch { }
+                    var bmp = new Bitmap(img.Width, img.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                    using (var g = Graphics.FromImage(bmp))
+                    {
+                        g.Clear(Color.Transparent);
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.DrawImage(img, 0, 0, img.Width, img.Height);
+                    }
+                    return bmp;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static GraphicsPath Round(Rectangle r, int radius)
+        {
+            var p = new GraphicsPath();
+            int d = radius * 2;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d - 1, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d - 1, r.Bottom - d - 1, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d - 1, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+    }
+
+    // ==================== SQLite（winsqlite3.dll） ====================
+
+    class SqliteDb : IDisposable
+    {
+        IntPtr _db;
+        bool _open;
+
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        static extern int sqlite3_open_v2(byte[] filename, out IntPtr db, int flags, IntPtr vfs);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        static extern int sqlite3_prepare_v2(IntPtr db, byte[] sql, int nByte, out IntPtr stmt, IntPtr tail);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        static extern int sqlite3_step(IntPtr stmt);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        static extern IntPtr sqlite3_column_text(IntPtr stmt, int col);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        static extern int sqlite3_column_bytes(IntPtr stmt, int col);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        static extern long sqlite3_column_int64(IntPtr stmt, int col);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        static extern int sqlite3_finalize(IntPtr stmt);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        static extern int sqlite3_close(IntPtr db);
+
+        public SqliteDb(string path)
+        {
+            byte[] p = Encoding.UTF8.GetBytes(path + "\0");
+            if (sqlite3_open_v2(p, out _db, 1, IntPtr.Zero) != 0)
+                throw new Exception("无法打开数据库");
+            _open = true;
+        }
+
+        public List<object[]> Query(string sql, int columns)
+        {
+            var rows = new List<object[]>();
+            IntPtr stmt;
+            byte[] b = Encoding.UTF8.GetBytes(sql + "\0");
+            if (sqlite3_prepare_v2(_db, b, -1, out stmt, IntPtr.Zero) != 0)
+                return rows;
+            try
+            {
+                while (sqlite3_step(stmt) == 100)
+                {
+                    var row = new object[columns];
+                    for (int i = 0; i < columns; i++)
+                    {
+                        IntPtr p = sqlite3_column_text(stmt, i);
+                        if (p == IntPtr.Zero)
+                        {
+                            row[i] = null;
+                        }
+                        else
+                        {
+                            int n = sqlite3_column_bytes(stmt, i);
+                            byte[] tmp = new byte[n];
+                            Marshal.Copy(p, tmp, 0, n);
+                            row[i] = Encoding.UTF8.GetString(tmp);
+                        }
+                    }
+                    rows.Add(row);
+                }
+            }
+            finally
+            {
+                sqlite3_finalize(stmt);
+            }
+            return rows;
+        }
+
+        public void Dispose()
+        {
+            if (_open)
+            {
+                sqlite3_close(_db);
+                _open = false;
+            }
+        }
+    }
+
+    // ==================== 扫描核心 ====================
+
+    static class Scanner
+    {
+        const int PageSize = 4096;
+        const int SaltSize = 16;
+        const int HmacSize = 64;
+        const int Reserve = 80;
+        const int BlobMax = 1024;
+        const ulong MaxAddr = 0x0000800000000000UL;
+        const int Chunk = 32 * 1024 * 1024;
+
+        static readonly byte[] CipherName = Encoding.ASCII.GetBytes("com.Tencent.WCDB.Config.Cipher");
+        static readonly byte[] XorMask = Hex("d2c7442458020000004889442450488b450048844c2448488944254048584c24");
+
+        public static ScanResult Scan(Action<string> progress)
+        {
+            progress("正在定位微信账号…");
+            string account = FindAccount();
+            if (account == null)
+                throw new Exception("没有找到微信 4.x 的表情目录。\n请确认本机已登录微信（xwechat_files\\wxid_*\\business\\emoticon）。");
+
+            string emoRoot = Path.Combine(account, "business", "emoticon");
+            string wxidDir = new DirectoryInfo(account).Name;
+            List<int> pids = WeChatPids();
+            if (pids.Count == 0)
+                throw new Exception("微信没有运行。\n请先打开并登录微信，再点“刷新”。");
+
+            progress("正在读取微信进程内存…");
+            string wxid = null;
+            byte[] emojiKey = null;
+            foreach (string variant in WxidVariants(wxidDir))
+            {
+                emojiKey = FindEmojiKey(pids, emoRoot, variant);
+                if (emojiKey != null)
+                {
+                    wxid = variant;
+                    break;
+                }
+            }
+            if (emojiKey == null)
+                throw new Exception("未能提取表情密钥。\n请确认微信已登录，并且不是刚启动（稍等几秒再刷新）。\n如果微信是以管理员身份运行的，请右键以管理员身份运行本程序。");
+
+            progress("正在解密表情数据库…");
+            string dbFile = Path.Combine(account, "db_storage", "emoticon", "emoticon.db");
+            if (!File.Exists(dbFile))
+                throw new Exception("找不到 emoticon.db，可能当前账号没有表情数据。");
+
+            string tmpDir = Path.Combine(Path.GetTempPath(), "wxemoji_lite_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            string tmpDb = Path.Combine(tmpDir, "emoticon.db");
+            try
+            {
+                DecryptDatabase(dbFile, tmpDb, pids);
+
+                progress("正在整理表情包…");
+                var store = ReadStore(emoRoot, emojiKey, tmpDb);
+                var mine = ReadMine(emoRoot, emojiKey, tmpDb, store.StoreMd5s);
+
+                progress("正在读取缩略图…");
+                var thumbs = LoadThumbs(emoRoot, emojiKey);
+                foreach (var pack in store.Packs) AssignThumbs(pack, thumbs);
+                AssignThumbs(mine, thumbs);
+
+                var result = new ScanResult();
+                result.Account = wxidDir;
+                foreach (var p in store.Packs) result.Packs.Add(p);
+                if (mine.Items.Count > 0) result.Packs.Add(mine);
+                result.MineCount = mine.Items.Count;
+
+                progress("正在生成预览…");
+                for (int i = 0; i < result.Packs.Count; i++)
+                {
+                    if ((i & 1) == 0) progress("正在生成预览… " + (i + 1) + "/" + result.Packs.Count);
+                    result.Packs[i].GetPreview();
+                }
+                return result;
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
+
+        static string FindAccount()
+        {
+            string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            string[] roots = { Path.Combine(docs, "xwechat_files"), Path.Combine(docs, "WeChat Files") };
+            string best = null;
+            DateTime bestTime = DateTime.MinValue;
+            long bestSize = -1;
+            foreach (string root in roots)
+            {
+                if (!Directory.Exists(root)) continue;
+                foreach (string dir in Directory.GetDirectories(root, "wxid_*"))
+                {
+                    string ps = Path.Combine(dir, "business", "emoticon", "PersistStore");
+                    string pd = Path.Combine(dir, "business", "emoticon", "Persist");
+                    if (!Directory.Exists(ps) && !Directory.Exists(pd)) continue;
+                    // 当前登录账号的 db_storage 最新；其次按文件量
+                    DateTime t = DateTime.MinValue;
+                    try
+                    {
+                        string db = Path.Combine(dir, "db_storage");
+                        if (Directory.Exists(db))
+                            foreach (string f in Directory.GetFiles(db, "*", SearchOption.AllDirectories))
+                            {
+                                DateTime m = File.GetLastWriteTime(f);
+                                if (m > t) t = m;
+                            }
+                    }
+                    catch { }
+                    long size = DirSize(ps);
+                    if (t > bestTime || (t == bestTime && size > bestSize))
+                    {
+                        bestTime = t;
+                        bestSize = size;
+                        best = dir;
+                    }
+                }
+            }
+            return best;
+        }
+
+        static long DirSize(string dir)
+        {
+            long n = 0;
+            try { foreach (string f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories)) n += new FileInfo(f).Length; }
+            catch { }
+            return n;
+        }
+
+        static List<int> WeChatPids()
+        {
+            var list = new List<Process>();
+            foreach (string name in new string[] { "Weixin", "WeChat" })
+            {
+                try { list.AddRange(Process.GetProcessesByName(name)); }
+                catch { }
+            }
+            var entries = new List<KeyValuePair<long, int>>();
+            foreach (var p in list)
+            {
+                try { entries.Add(new KeyValuePair<long, int>(p.WorkingSet64, p.Id)); }
+                catch { }
+                try { p.Dispose(); } catch { }
+            }
+            entries.Sort(delegate(KeyValuePair<long, int> a, KeyValuePair<long, int> b) { return b.Key.CompareTo(a.Key); });
+            var pids = new List<int>();
+            foreach (var e in entries) pids.Add(e.Value);
+            return pids;
+        }
+
+        static string[] WxidVariants(string dir)
+        {
+            var list = new List<string>();
+            string stripped = System.Text.RegularExpressions.Regex.IsMatch(dir, "_[0-9a-fA-F]{4}$")
+                ? System.Text.RegularExpressions.Regex.Replace(dir, "_[0-9a-fA-F]{4}$", "")
+                : dir;
+            // 密钥使用的 wxid 通常是去掉末尾 _xxxx 的形式，优先尝试
+            list.Add(stripped);
+            if (stripped != dir) list.Add(dir);
+            return list.ToArray();
+        }
+
+        static byte[] FindEmojiKey(List<int> pids, string emoRoot, string wxid)
+        {
+            var samples = new List<byte[]>();
+            var paths = new List<string>();
+            paths.AddRange(Directory.GetFiles(Path.Combine(emoRoot, "PersistStore"), "*", SearchOption.AllDirectories));
+            string persistDir = Path.Combine(emoRoot, "Persist");
+            if (paths.Count < 2 && Directory.Exists(persistDir))
+                paths.AddRange(Directory.GetFiles(persistDir, "*", SearchOption.AllDirectories));
+            paths.Sort(delegate(string a, string b) { return new FileInfo(a).Length.CompareTo(new FileInfo(b).Length); });
+            for (int i = 0; i < paths.Count && i < 2; i++)
+            {
+                try { samples.Add(File.ReadAllBytes(paths[i])); }
+                catch { }
+            }
+            if (samples.Count == 0) return null;
+
+            var seen = new HashSet<string>();
+            foreach (int pid in pids)
+            {
+                IntPtr h = Native.OpenProcess(0x0410, false, pid);
+                if (h == IntPtr.Zero) continue;
+                try
+                {
+                    foreach (ulong[] reg in Native.Regions(h))
+                    {
+                        ulong off = 0;
+                        byte[] tail = null;
+                        while (off < reg[1])
+                        {
+                            int cur = (int)Math.Min((ulong)Chunk, reg[1] - off);
+                            byte[] chunk = Native.Read(h, reg[0] + off, cur);
+                            if (chunk != null)
+                            {
+                                byte[] data = tail == null ? chunk : Concat(tail, chunk);
+                                int i = 0;
+                                while (i < data.Length)
+                                {
+                                    if (data[i] >= (byte)'0' && data[i] <= (byte)'9')
+                                    {
+                                        int start = i;
+                                        while (i < data.Length && data[i] >= (byte)'0' && data[i] <= (byte)'9') i++;
+                                        int len = i - start;
+                                        if (len >= 6 && len <= 12)
+                                        {
+                                            string seed = Encoding.ASCII.GetString(data, start, len);
+                                            if (seen.Add(seed))
+                                            {
+                                                byte[] key = DeriveEmojiKey(seed, wxid);
+                                                int hits = 0;
+                                                foreach (byte[] s in samples) if (FirstBlockOk(s, key)) hits++;
+                                                if (hits >= Math.Min(2, samples.Count)) return key;
+                                            }
+                                        }
+                                    }
+                                    else i++;
+                                }
+                                int keep = Math.Min(64, data.Length);
+                                tail = Slice(data, data.Length - keep, keep);
+                            }
+                            else tail = null;
+                            off += (ulong)cur;
+                        }
+                    }
+                }
+                finally { Native.CloseHandle(h); }
+            }
+            return null;
+        }
+
+        static byte[] DeriveEmojiKey(string seed, string wxid)
+        {
+            using (var md5 = MD5.Create())
+                return md5.ComputeHash(Encoding.UTF8.GetBytes(seed + wxid + "EMOTICON"));
+        }
+
+        static bool FirstBlockOk(byte[] data, byte[] key)
+        {
+            if (data.Length < 16) return false;
+            try
+            {
+                using (var aes = Aes.Create())
+                {
+                    aes.Mode = CipherMode.CBC;
+                    aes.Padding = PaddingMode.None;
+                    aes.Key = key;
+                    aes.IV = key;
+                    byte[] head = new byte[16];
+                    Buffer.BlockCopy(data, 0, head, 0, 16);
+                    byte[] plain = aes.CreateDecryptor().TransformFinalBlock(head, 0, 16);
+                    return Magic(plain);
+                }
+            }
+            catch { return false; }
+        }
+
+        static bool Magic(byte[] b)
+        {
+            if (b.Length < 4) return false;
+            if (b[0] == 'G' && b[1] == 'I' && b[2] == 'F') return true;
+            if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) return true;
+            if (b[0] == 0xFF && b[1] == 0xD8) return true;
+            if (b[0] == 'w' && b[1] == 'x' && b[2] == 'g' && b[3] == 'f') return true;
+            if (b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F') return true;
+            return false;
+        }
+
+        // ---------- 数据库 ----------
+
+        static void DecryptDatabase(string src, string dst, List<int> pids)
+        {
+            byte[] page1 = new byte[PageSize];
+            using (var fs = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                ReadFull(fs, page1, PageSize);
+            }
+            byte[] key = null;
+            foreach (int pid in pids)
+            {
+                key = ScanDbKey(pid, page1);
+                if (key != null) break;
+            }
+            if (key == null) throw new Exception("未能提取数据库密钥。\n请稍等几秒后点“刷新”（微信密钥会随登录刷新）。");
+
+            long size = new FileInfo(src).Length;
+            long total = (size + PageSize - 1) / PageSize;
+            using (var fin = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var fout = File.Create(dst))
+            {
+                byte[] page = new byte[PageSize];
+                for (long pg = 1; pg <= total; pg++)
+                {
+                    int n = ReadFull(fin, page, PageSize);
+                    if (n == 0) break;
+                    if (n < PageSize) Array.Clear(page, n, PageSize - n);
+                    byte[] plain = DecryptPage(key, page, pg);
+                    fout.Write(plain, 0, plain.Length);
+                }
+            }
+        }
+
+        static byte[] DecryptPage(byte[] key, byte[] page, long pgno)
+        {
+            byte[] iv = new byte[16];
+            Buffer.BlockCopy(page, PageSize - Reserve, iv, 0, 16);
+            using (var aes = Aes.Create())
+            {
+                aes.Mode = CipherMode.CBC;
+                aes.Padding = PaddingMode.None;
+                aes.Key = key;
+                aes.IV = iv;
+                var dec = aes.CreateDecryptor();
+                if (pgno == 1)
+                {
+                    byte[] body = new byte[PageSize - SaltSize - Reserve];
+                    Buffer.BlockCopy(page, SaltSize, body, 0, body.Length);
+                    byte[] plain = dec.TransformFinalBlock(body, 0, body.Length);
+                    byte[] outb = new byte[PageSize];
+                    byte[] hdr = Encoding.ASCII.GetBytes("SQLite format 3\0");
+                    Buffer.BlockCopy(hdr, 0, outb, 0, 16);
+                    Buffer.BlockCopy(plain, 0, outb, 16, plain.Length);
+                    return outb;
+                }
+                else
+                {
+                    byte[] body = new byte[PageSize - Reserve];
+                    Buffer.BlockCopy(page, 0, body, 0, body.Length);
+                    byte[] plain = dec.TransformFinalBlock(body, 0, body.Length);
+                    byte[] outb = new byte[PageSize];
+                    Buffer.BlockCopy(plain, 0, outb, 0, plain.Length);
+                    return outb;
+                }
+            }
+        }
+
+        static byte[] ScanDbKey(int pid, byte[] page1)
+        {
+            IntPtr h = Native.OpenProcess(0x0410, false, pid);
+            if (h == IntPtr.Zero) return null;
+            try
+            {
+                var regions = Native.Regions(h);
+                var needles = new HashSet<ulong>();
+                foreach (ulong[] reg in regions)
+                {
+                    ulong off = 0;
+                    byte[] tail = null;
+                    ulong tailBase = reg[0];
+                    while (off < reg[1])
+                    {
+                        int cur = (int)Math.Min((ulong)Chunk, reg[1] - off);
+                        byte[] chunk = Native.Read(h, reg[0] + off, cur);
+                        if (chunk != null)
+                        {
+                            byte[] data = tail == null ? chunk : Concat(tail, chunk);
+                            ulong dbase = tail == null ? reg[0] + off : tailBase;
+                            int pos = IndexOf(data, CipherName, 0);
+                            while (pos >= 0)
+                            {
+                                needles.Add(dbase + (ulong)pos);
+                                pos = IndexOf(data, CipherName, pos + 1);
+                            }
+                            int keep = Math.Min(32, data.Length);
+                            tail = Slice(data, data.Length - keep, keep);
+                            tailBase = dbase + (ulong)(data.Length - keep);
+                        }
+                        else { tail = null; tailBase = reg[0] + off + (ulong)cur; }
+                        off += (ulong)cur;
+                    }
+                }
+                if (needles.Count == 0) return null;
+
+                var patterns = new List<byte[]>();
+                foreach (ulong a in needles)
+                {
+                    byte[] p = new byte[16];
+                    Buffer.BlockCopy(BitConverter.GetBytes(a), 0, p, 0, 8);
+                    Buffer.BlockCopy(BitConverter.GetBytes((ulong)CipherName.Length), 0, p, 8, 8);
+                    patterns.Add(p);
+                }
+
+                var seen = new HashSet<string>();
+                foreach (ulong[] reg in regions)
+                {
+                    ulong off = 0;
+                    byte[] tail = null;
+                    ulong tailBase = reg[0];
+                    while (off < reg[1])
+                    {
+                        int cur = (int)Math.Min((ulong)Chunk, reg[1] - off);
+                        byte[] chunk = Native.Read(h, reg[0] + off, cur);
+                        if (chunk != null)
+                        {
+                            byte[] data = tail == null ? chunk : Concat(tail, chunk);
+                            ulong dbase = tail == null ? reg[0] + off : tailBase;
+                            foreach (byte[] pat in patterns)
+                            {
+                                int pos = IndexOf(data, pat, 0);
+                                while (pos >= 0)
+                                {
+                                    ulong qaddr = dbase + (ulong)pos;
+                                    if (qaddr > 0x20)
+                                    {
+                                        byte[] node = Native.Read(h, qaddr - 0x10, 0x50);
+                                        if (node != null && node.Length >= 0x40)
+                                        {
+                                            ulong n1 = BitConverter.ToUInt64(node, 0x10);
+                                            ulong n2 = BitConverter.ToUInt64(node, 0x18);
+                                            if (n1 == 0) n1 = 0;
+                                            if (n2 == (ulong)CipherName.Length)
+                                            {
+                                                ulong cfg = BitConverter.ToUInt64(node, 0x28);
+                                                if (cfg >= 0x10000 && cfg < MaxAddr)
+                                                {
+                                                    byte[] obj = Native.Read(h, cfg + 0x88, 0x28);
+                                                    if (obj != null && obj.Length >= 0x18)
+                                                    {
+                                                        ulong dp = BitConverter.ToUInt64(obj, 0x8);
+                                                        ulong dl = BitConverter.ToUInt64(obj, 0x10);
+                                                        if (dl > 0 && dl <= BlobMax && dp >= 0x10000 && dp < MaxAddr)
+                                                        {
+                                                            byte[] blob = Native.Read(h, dp, (int)dl);
+                                                            if (blob != null && blob.Length == (int)dl)
+                                                            {
+                                                                byte[] decoded = new byte[blob.Length];
+                                                                for (int i = 0; i < blob.Length; i++) decoded[i] = (byte)(blob[i] ^ XorMask[i % XorMask.Length]);
+                                                                byte[] key = ExtractCipherKey(decoded, page1);
+                                                                if (key != null) return key;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    pos = IndexOf(data, pat, pos + 1);
+                                }
+                                if (patterns.Count == 0) break;
+                            }
+                            int keep = Math.Min(128, data.Length);
+                            tail = Slice(data, data.Length - keep, keep);
+                            tailBase = dbase + (ulong)(data.Length - keep);
+                        }
+                        else { tail = null; tailBase = reg[0] + off + (ulong)cur; }
+                        off += (ulong)cur;
+                    }
+                }
+                return null;
+            }
+            finally { Native.CloseHandle(h); }
+        }
+
+        static byte[] ExtractCipherKey(byte[] data, byte[] page1)
+        {
+            for (int i = 0; i + 1 < data.Length; i++)
+            {
+                if ((data[i] != 'x' && data[i] != 'X') || data[i + 1] != 0x27) continue;
+                int j = i + 2;
+                while (j < data.Length && IsHex(data[j])) j++;
+                int len = j - (i + 2);
+                if (len < 64 || len > 192 || j >= data.Length || data[j] != 0x27) continue;
+                string run = Encoding.ASCII.GetString(data, i + 2, len).ToLowerInvariant();
+                var starts = new List<int>();
+                starts.Add(0);
+                if (len > 96) for (int s = 0; s + 64 <= len; s += 32) starts.Add(s);
+                foreach (int st in starts)
+                {
+                    if (st + 64 > len) continue;
+                    byte[] key = Hex(run.Substring(st, 64));
+                    int distinct = CountDistinct(key);
+                    if (distinct < 15) continue;
+                    if (VerifyDbKey(key, page1)) return key;
+                }
+            }
+            return null;
+        }
+
+        static bool VerifyDbKey(byte[] encKey, byte[] page1)
+        {
+            byte[] salt = new byte[16];
+            Buffer.BlockCopy(page1, 0, salt, 0, 16);
+            byte[] macSalt = new byte[16];
+            for (int i = 0; i < 16; i++) macSalt[i] = (byte)(salt[i] ^ 0x3A);
+            using (var kdf = new Rfc2898DeriveBytes(encKey, macSalt, 2, HashAlgorithmName.SHA512))
+            {
+                byte[] macKey = kdf.GetBytes(32);
+                using (var hmac = new HMACSHA512(macKey))
+                {
+                    byte[] data = new byte[PageSize - Reserve + 16 - 16];
+                    Buffer.BlockCopy(page1, 16, data, 0, data.Length);
+                    hmac.TransformBlock(data, 0, data.Length, null, 0);
+                    hmac.TransformFinalBlock(BitConverter.GetBytes(1), 0, 4);
+                    byte[] stored = new byte[64];
+                    Buffer.BlockCopy(page1, PageSize - 64, stored, 0, 64);
+                    return SlowEquals(hmac.Hash, stored);
+                }
+            }
+        }
+
+        // ---------- 表情包 ----------
+
+        class StoreResult
+        {
+            public List<EmojiPack> Packs = new List<EmojiPack>();
+            public HashSet<string> StoreMd5s = new HashSet<string>();
+        }
+
+        static StoreResult ReadStore(string emoRoot, byte[] key, string dbPath)
+        {
+            var result = new StoreResult();
+            var blobs = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            string storeDir = Path.Combine(emoRoot, "PersistStore");
+            if (Directory.Exists(storeDir))
+            {
+                foreach (string f in Directory.GetFiles(storeDir, "*", SearchOption.AllDirectories))
+                {
+                    try
+                    {
+                        byte[] dec = DecryptEmojiFile(f, key);
+                        foreach (byte[] part in SplitContainer(dec))
+                        {
+                            string md5 = Md5(part);
+                            if (!blobs.ContainsKey(md5)) blobs[md5] = part;
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            var persist = PersistFiles(emoRoot);
+
+            var packages = new List<string[]>();
+            var captions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var files = new Dictionary<string, List<string[]>>();
+            var order = new Dictionary<string, long>();
+
+            using (var db = new SqliteDb(dbPath))
+            {
+                foreach (object[] r in db.Query("SELECT package_id_, package_name_ FROM kStoreEmoticonPackageTable", 2))
+                    packages.Add(new string[] { Str(r[0]), Str(r[1]) });
+
+                foreach (object[] r in db.Query("SELECT package_id_, md5_, caption_ FROM kStoreEmoticonCaptionsTable", 3))
+                {
+                    string k = Str(r[0]) + "|" + Str(r[1]);
+                    if (!captions.ContainsKey(k)) captions[k] = Str(r[2]);
+                }
+
+                foreach (object[] r in db.Query("SELECT package_id_, md5_, sort_order_ FROM kStoreEmoticonFilesTable", 3))
+                {
+                    string pid = Str(r[0]);
+                    if (!files.ContainsKey(pid)) files[pid] = new List<string[]>();
+                    files[pid].Add(new string[] { Str(r[1]), Str(r[2]) });
+                }
+            }
+
+            foreach (string[] pkg in packages)
+            {
+                string pid = pkg[0];
+                string name = pkg[1];
+                if (string.IsNullOrEmpty(name)) name = pid;
+                List<string[]> rows;
+                if (!files.TryGetValue(pid, out rows)) continue;
+                rows.Sort(delegate(string[] a, string[] b) { return IntVal(a[1]).CompareTo(IntVal(b[1])); });
+
+                var pack = new EmojiPack();
+                pack.Name = name;
+                pack.IsMine = false;
+                foreach (string[] row in rows)
+                {
+                    string md5 = row[0];
+                    byte[] data;
+                    if (!blobs.TryGetValue(md5, out data))
+                    {
+                        string path;
+                        if (persist.TryGetValue(md5, out path)) { try { data = DecryptEmojiFile(path, key); } catch { data = null; } }
+                    }
+                    if (data == null) continue;
+                    string cap;
+                    captions.TryGetValue(pid + "|" + md5, out cap);
+                    var item = new EmojiItem();
+                    item.Md5 = md5;
+                    item.Caption = cap ?? "";
+                    item.Sort = IntVal(row[1]);
+                    item.Data = data;
+                    pack.Items.Add(item);
+                    result.StoreMd5s.Add(md5);
+                }
+                if (pack.Items.Count > 0)
+                {
+                    pack.Subtitle = pack.Items.Count + " 个表情 · 合集";
+                    pack.Order = PackageStamp(pid);
+                    result.Packs.Add(pack);
+                }
+            }
+
+            // 新的包排在前面
+            result.Packs.Sort(delegate(EmojiPack a, EmojiPack b)
+            {
+                return b.Order.CompareTo(a.Order);
+            });
+            return result;
+        }
+
+        static long PackageStamp(string packageId)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(packageId, @"stiker_(\d{10})");
+            if (m.Success)
+            {
+                long stamp;
+                if (long.TryParse(m.Groups[1].Value, out stamp)) return stamp;
+            }
+            long h = 0;
+            foreach (char c in packageId) h = h * 131 + c;
+            return h;
+        }
+
+        static EmojiPack ReadMine(string emoRoot, byte[] key, string dbPath, HashSet<string> storeMd5s)
+        {
+            var pack = new EmojiPack();
+            pack.Name = "我的表情";
+            pack.IsMine = true;
+
+            var persist = PersistFiles(emoRoot);
+            var order = new List<string>();
+            using (var db = new SqliteDb(dbPath))
+            {
+                foreach (object[] r in db.Query("SELECT md5 FROM kFavEmoticonOrderTable", 1))
+                {
+                    string md5 = Str(r[0]);
+                    if (!string.IsNullOrEmpty(md5) && !order.Contains(md5)) order.Add(md5);
+                }
+            }
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string md5 in order)
+            {
+                string path;
+                if (!persist.TryGetValue(md5, out path)) continue;
+                if (storeMd5s.Contains(md5)) continue;
+                byte[] data;
+                try { data = DecryptEmojiFile(path, key); } catch { continue; }
+                var item = new EmojiItem();
+                item.Md5 = md5;
+                item.Caption = "";
+                item.Sort = pack.Items.Count + 1;
+                item.Data = data;
+                pack.Items.Add(item);
+                seen.Add(md5);
+            }
+            // 其余本地自定义表情（不重复收藏里的）
+            var rest = new List<string>();
+            foreach (string md5 in persist.Keys)
+            {
+                if (!seen.Contains(md5) && !storeMd5s.Contains(md5)) rest.Add(md5);
+            }
+            rest.Sort(StringComparer.OrdinalIgnoreCase);
+            foreach (string md5 in rest)
+            {
+                byte[] data;
+                try { data = DecryptEmojiFile(persist[md5], key); } catch { continue; }
+                var item = new EmojiItem();
+                item.Md5 = md5;
+                item.Sort = pack.Items.Count + 1;
+                item.Data = data;
+                pack.Items.Add(item);
+            }
+            pack.Subtitle = pack.Items.Count + " 个表情 · 未命名";
+            return pack;
+        }
+
+        static Dictionary<string, string> PersistFiles(string emoRoot)
+        {
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string dir = Path.Combine(emoRoot, "Persist");
+            if (!Directory.Exists(dir)) return map;
+            foreach (string f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+            {
+                string md5 = Path.GetFileName(f);
+                int dot = md5.IndexOf('.');
+                if (dot > 0) md5 = md5.Substring(0, dot);
+                if (!map.ContainsKey(md5)) map[md5] = f;
+            }
+            return map;
+        }
+
+        static Dictionary<string, byte[]> LoadThumbs(string emoRoot, byte[] key)
+        {
+            var map = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            foreach (string sub in new string[] { "Thumb", "ThumbStore" })
+            {
+                string dir = Path.Combine(emoRoot, sub);
+                if (!Directory.Exists(dir)) continue;
+                foreach (string f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+                {
+                    string md5 = Path.GetFileName(f);
+                    int dot = md5.IndexOf('.');
+                    if (dot > 0) md5 = md5.Substring(0, dot);
+                    if (map.ContainsKey(md5)) continue;
+                    try
+                    {
+                        byte[] data = DecryptEmojiFile(f, key);
+                        if (data.Length > 8 && (data[0] == 0x89 || data[0] == 0xFF || data[0] == 'G')) map[md5] = data;
+                    }
+                    catch { }
+                }
+            }
+            return map;
+        }
+
+        static void AssignThumbs(EmojiPack pack, Dictionary<string, byte[]> thumbs)
+        {
+            foreach (var item in pack.Items)
+            {
+                byte[] data;
+                if (thumbs.TryGetValue(item.Md5, out data)) item.PreviewData = data;
+            }
+        }
+
+        static byte[] DecryptEmojiFile(string path, byte[] key)
+        {
+            byte[] data = File.ReadAllBytes(path);
+            using (var aes = Aes.Create())
+            {
+                aes.Mode = CipherMode.CBC;
+                aes.Padding = PaddingMode.None;
+                aes.Key = key;
+                aes.IV = key;
+                byte[] plain;
+                if (data.Length % 16 != 0)
+                {
+                    int len = data.Length / 16 * 16;
+                    byte[] cut = new byte[len];
+                    Buffer.BlockCopy(data, 0, cut, 0, len);
+                    plain = aes.CreateDecryptor().TransformFinalBlock(cut, 0, cut.Length);
+                }
+                else plain = aes.CreateDecryptor().TransformFinalBlock(data, 0, data.Length);
+
+                if (plain.Length > 0)
+                {
+                    int pad = plain[plain.Length - 1];
+                    if (pad >= 1 && pad <= 16)
+                    {
+                        bool ok = true;
+                        for (int i = plain.Length - pad; i < plain.Length; i++) if (plain[i] != pad) { ok = false; break; }
+                        if (ok) Array.Resize(ref plain, plain.Length - pad);
+                    }
+                }
+                return plain;
+            }
+        }
+
+        // ---------- 容器分割 ----------
+
+        static List<byte[]> SplitContainer(byte[] data)
+        {
+            var parts = new List<byte[]>();
+            int i = 0, n = data.Length;
+            while (i < n - 3)
+            {
+                string ext = MagicAt(data, i);
+                if (ext == null) { i++; continue; }
+                int end = ParseEnd(data, i, ext);
+                if (end < 0)
+                {
+                    if (ext == "wxgf" || ext == "webp")
+                    {
+                        int next = -1;
+                        for (int j = i + 4; j < n - 3; j++) if (MagicAt(data, j) != null) { next = j; break; }
+                        end = next >= 0 ? next : n;
+                    }
+                    else { i++; continue; }
+                }
+                if (end - i < 16) { i++; continue; }
+                byte[] part = new byte[end - i];
+                Buffer.BlockCopy(data, i, part, 0, part.Length);
+                parts.Add(part);
+                i = end;
+            }
+            return parts;
+        }
+
+        static string MagicAt(byte[] d, int i)
+        {
+            if (i + 8 <= d.Length && d[i] == 0x89 && d[i + 1] == 0x50 && d[i + 2] == 0x4E && d[i + 3] == 0x47) return "png";
+            if (i + 6 <= d.Length && d[i] == 'G' && d[i + 1] == 'I' && d[i + 2] == 'F') return "gif";
+            if (i + 2 <= d.Length && d[i] == 0xFF && d[i + 1] == 0xD8) return "jpg";
+            if (i + 4 <= d.Length && d[i] == 'w' && d[i + 1] == 'x' && d[i + 2] == 'g' && d[i + 3] == 'f') return "wxgf";
+            if (i + 4 <= d.Length && d[i] == 'R' && d[i + 1] == 'I' && d[i + 2] == 'F' && d[i + 3] == 'F') return "webp";
+            return null;
+        }
+
+        static int ParseEnd(byte[] d, int i, string ext)
+        {
+            if (ext == "png") return PngEnd(d, i);
+            if (ext == "gif") return GifEnd(d, i);
+            if (ext == "jpg") return JpegEnd(d, i);
+            return -1;
+        }
+
+        static int PngEnd(byte[] d, int start)
+        {
+            int pos = start + 8, n = d.Length;
+            while (pos + 8 <= n)
+            {
+                uint len = (uint)((d[pos] << 24) | (d[pos + 1] << 16) | (d[pos + 2] << 8) | d[pos + 3]);
+                bool iend = d[pos + 4] == 'I' && d[pos + 5] == 'E' && d[pos + 6] == 'N' && d[pos + 7] == 'D';
+                long end = (long)pos + 8 + len + 4;
+                if (end > n) return -1;
+                if (iend) return (int)end;
+                pos = (int)end;
+            }
+            return -1;
+        }
+
+        static int GifEnd(byte[] d, int start)
+        {
+            int pos = start + 6, n = d.Length;
+            if (pos + 7 > n) return -1;
+            byte flags = d[pos + 4];
+            pos += 7;
+            if ((flags & 0x80) != 0) pos += 3 * (1 << ((flags & 0x07) + 1));
+            while (pos < n)
+            {
+                byte b = d[pos];
+                if (b == 0x3B) return pos + 1;
+                if (b == 0x21) pos += 2;
+                else if (b == 0x2C)
+                {
+                    pos += 10;
+                    if (pos <= n && (d[pos - 1] & 0x80) != 0) pos += 3 * (1 << ((d[pos - 1] & 0x07) + 1));
+                    if (pos >= n) return -1;
+                    pos += 1;
+                }
+                else return -1;
+                while (pos < n)
+                {
+                    int sz = d[pos++];
+                    if (sz == 0) break;
+                    pos += sz;
+                }
+                if (pos > n) return -1;
+            }
+            return -1;
+        }
+
+        static int JpegEnd(byte[] d, int start)
+        {
+            int pos = start + 2, n = d.Length;
+            while (pos + 2 <= n)
+            {
+                if (d[pos] != 0xFF) { pos++; continue; }
+                if (d[pos + 1] == 0x00) { pos += 2; continue; }
+                int marker = d[pos + 1];
+                if (marker == 0xD9) return pos + 2;
+                if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) { pos += 2; continue; }
+                if (pos + 4 > n) return -1;
+                int seg = (d[pos + 2] << 8) | d[pos + 3];
+                if (seg < 2 || pos + 2 + seg > n) return -1;
+                pos += 2 + seg;
+            }
+            return -1;
+        }
+
+        // ---------- 工具 ----------
+
+        public static string Sanitize(string name)
+        {
+            if (name == null) return "";
+            var sb = new StringBuilder();
+            foreach (char c in name)
+            {
+                if ("\\/:*?\"<>|".IndexOf(c) >= 0 || c < 32) sb.Append('_');
+                else sb.Append(c);
+            }
+            string s = sb.ToString().Trim().Trim('.');
+            return s.Length == 0 ? "未命名" : s;
+        }
+
+        static string Str(object o) { return o == null ? "" : o.ToString(); }
+
+        static int IntVal(string s)
+        {
+            int n;
+            return int.TryParse(s, out n) ? n : 0;
+        }
+
+        static int CountDistinct(byte[] b)
+        {
+            var set = new HashSet<byte>();
+            foreach (byte x in b) set.Add(x);
+            return set.Count;
+        }
+
+        static bool IsHex(byte b)
+        {
+            return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+        }
+
+        static byte[] Hex(string s)
+        {
+            byte[] b = new byte[s.Length / 2];
+            for (int i = 0; i < b.Length; i++) b[i] = Convert.ToByte(s.Substring(i * 2, 2), 16);
+            return b;
+        }
+
+        static byte[] Concat(byte[] a, byte[] b)
+        {
+            byte[] r = new byte[a.Length + b.Length];
+            Buffer.BlockCopy(a, 0, r, 0, a.Length);
+            Buffer.BlockCopy(b, 0, r, a.Length, b.Length);
+            return r;
+        }
+
+        static byte[] Slice(byte[] a, int start, int len)
+        {
+            byte[] r = new byte[len];
+            Buffer.BlockCopy(a, start, r, 0, len);
+            return r;
+        }
+
+        static int IndexOf(byte[] haystack, byte[] needle, int start)
+        {
+            int n = needle.Length;
+            if (n == 0) return -1;
+            int last = haystack.Length - n;
+            for (int i = start; i <= last; i++)
+            {
+                int j = 0;
+                while (j < n && haystack[i + j] == needle[j]) j++;
+                if (j == n) return i;
+            }
+            return -1;
+        }
+
+        static int ReadFull(Stream s, byte[] buf, int size)
+        {
+            int total = 0;
+            while (total < size)
+            {
+                int n = s.Read(buf, total, size - total);
+                if (n <= 0) break;
+                total += n;
+            }
+            return total;
+        }
+
+        static bool SlowEquals(byte[] a, byte[] b)
+        {
+            if (a.Length != b.Length) return false;
+            int diff = 0;
+            for (int i = 0; i < a.Length; i++) diff |= a[i] ^ b[i];
+            return diff == 0;
+        }
+
+        static string Md5(byte[] data)
+        {
+            using (var md5 = MD5.Create())
+            {
+                byte[] h = md5.ComputeHash(data);
+                var sb = new StringBuilder(32);
+                foreach (byte b in h) sb.Append(b.ToString("x2"));
+                return sb.ToString();
+            }
+        }
+    }
+
+    // ==================== 导出 ====================
+
+    static class Exporter
+    {
+        static string _ffmpeg;
+        static bool _ffmpegSearched;
+        public static int LastRawWxgf;
+
+        public static int Export(List<EmojiPack> packs, string root, Action<int, int, string> progress, out int failed)
+        {
+            LastRawWxgf = 0;
+            int total = 0, done = 0;
+            foreach (var p in packs) foreach (var it in p.Items) if (it.Selected) total++;
+            failed = 0;
+
+            foreach (var pack in packs)
+            {
+                int selectedCount = 0;
+                foreach (var it in pack.Items) if (it.Selected) selectedCount++;
+                if (selectedCount == 0) continue;
+
+                bool mine = pack.IsMine;
+                string dir = mine ? Path.Combine(root, "我的表情") : Path.Combine(root, "合集", Scanner.Sanitize(pack.Name));
+                Directory.CreateDirectory(dir);
+
+                var used = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                int index = 0;
+                foreach (var item in pack.Items)
+                {
+                    if (!item.Selected) continue;
+                    index++;
+                    string ext = item.Ext;
+                    byte[] data = item.Data;
+                    string outPath;
+
+                    if (mine)
+                    {
+                        string baseName = string.Format("{0:000}_{1}", index, item.Md5.Substring(0, Math.Min(6, item.Md5.Length)));
+                        outPath = Path.Combine(dir, baseName + "." + ext);
+                    }
+                    else
+                    {
+                        string label = Scanner.Sanitize(item.Caption);
+                        if (label.Length == 0) label = item.Md5.Substring(0, Math.Min(8, item.Md5.Length));
+                        string key = label + "." + ext;
+                        int count;
+                        used.TryGetValue(key, out count);
+                        used[key] = count + 1;
+                        string baseName = string.Format("{0:00}_{1}", item.Sort, label);
+                        if (count > 0) baseName += "_" + (count + 1);
+                        outPath = Path.Combine(dir, baseName + "." + ext);
+                    }
+
+                    try
+                    {
+                        if (ext == "wxgf")
+                        {
+                            string gif = TryConvertWxgf(data, outPath);
+                            if (gif != null)
+                            {
+                                done++;
+                                progress(done, total, Path.GetFileName(gif));
+                                continue;
+                            }
+                            LastRawWxgf++;
+                        }
+                        File.WriteAllBytes(outPath, data);
+                        done++;
+                        progress(done, total, Path.GetFileName(outPath));
+                    }
+                    catch
+                    {
+                        failed++;
+                        done++;
+                        progress(done, total, "失败: " + Path.GetFileName(outPath));
+                    }
+                }
+            }
+            return done - failed;
+        }
+
+        static string TryConvertWxgf(byte[] data, string outPath)
+        {
+            string ff = FindFfmpeg();
+            if (ff == null) return null;
+            string gifPath = Path.ChangeExtension(outPath, ".gif");
+            string tmp = Path.Combine(Path.GetTempPath(), "wxemoji_" + Guid.NewGuid().ToString("N") + ".hevc");
+            try
+            {
+                int off = (data.Length > 16 && data[0] == 'w') ? 16 : 0;
+                byte[] body = new byte[data.Length - off];
+                Buffer.BlockCopy(data, off, body, 0, body.Length);
+                File.WriteAllBytes(tmp, body);
+                var psi = new ProcessStartInfo(ff,
+                    "-hide_banner -loglevel error -y -f hevc -i \"" + tmp + "\" " +
+                    "-vf \"setpts=PTS*3,split[s0][s1];[s0]palettegen=reserve_transparent=1[p];[s1][p]paletteuse=alpha_threshold=128\" " +
+                    "-vsync 0 -loop 0 \"" + gifPath + "\"");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                using (var p = Process.Start(psi)) p.WaitForExit(30000);
+                if (File.Exists(gifPath) && new FileInfo(gifPath).Length > 100)
+                {
+                    try
+                    {
+                        bool single = false;
+                        Bitmap copy = null;
+                        using (var im = Image.FromFile(gifPath))
+                        {
+                            single = im.GetFrameCount(System.Drawing.Imaging.FrameDimension.Time) <= 1;
+                            if (single)
+                            {
+                                copy = new Bitmap(im.Width, im.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                                using (var g = Graphics.FromImage(copy))
+                                {
+                                    g.Clear(Color.Transparent);
+                                    g.DrawImage(im, 0, 0, im.Width, im.Height);
+                                }
+                            }
+                        }
+                        if (single && copy != null)
+                        {
+                            string pngPath = Path.ChangeExtension(outPath, ".png");
+                            copy.Save(pngPath, System.Drawing.Imaging.ImageFormat.Png);
+                            copy.Dispose();
+                            File.Delete(gifPath);
+                            return pngPath;
+                        }
+                    }
+                    catch { }
+                    return gifPath;
+                }
+                return null;
+            }
+            catch { return null; }
+            finally { try { File.Delete(tmp); } catch { } }
+        }
+
+        public static string FindFfmpeg()
+        {
+            if (_ffmpegSearched) return _ffmpeg;
+            _ffmpegSearched = true;
+            var candidates = new List<string>();
+            candidates.Add(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ffmpeg.exe"));
+            string path = Environment.GetEnvironmentVariable("PATH");
+            if (path != null)
+            {
+                foreach (string d in path.Split(';'))
+                {
+                    if (d.Trim().Length == 0) continue;
+                    try { candidates.Add(Path.Combine(d.Trim(), "ffmpeg.exe")); } catch { }
+                }
+            }
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            try
+            {
+                foreach (string f in Directory.GetFiles(Path.Combine(home, ".vscode", "extensions"), "ffmpeg.exe", SearchOption.AllDirectories))
+                    candidates.Add(f);
+            }
+            catch { }
+            foreach (string f in candidates)
+            {
+                try
+                {
+                    if (!File.Exists(f)) continue;
+                    var psi = new ProcessStartInfo(f, "-version");
+                    psi.UseShellExecute = false;
+                    psi.CreateNoWindow = true;
+                    psi.RedirectStandardOutput = true;
+                    psi.RedirectStandardError = true;
+                    using (var p = Process.Start(psi))
+                    {
+                        string text = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+                        p.WaitForExit(3000);
+                        if (text.IndexOf("ffmpeg version", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            _ffmpeg = f;
+                            return _ffmpeg;
+                        }
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
+    }
+
+    // ==================== 控件 ====================
+
+    class SearchBox : Panel
+    {
+        TextBox _box;
+        public event EventHandler QueryChanged;
+        string _placeholder = "搜索合集…";
+        Rectangle _clearRect;
+        Font _fClear = new Font("Microsoft YaHei UI", 11f);
+        bool _showingPlaceholder;
+        bool _suppress;
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _fClear.Dispose();
+            base.Dispose(disposing);
+        }
+
+        public string Query { get { return _showingPlaceholder ? "" : _box.Text; } }
+
+        public SearchBox()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Color.FromArgb(243, 244, 246);
+            _box = new TextBox();
+            _box.BorderStyle = BorderStyle.None;
+            _box.BackColor = BackColor;
+            _box.Font = new Font("Microsoft YaHei UI", 9.5f);
+            _box.ForeColor = Color.FromArgb(40, 40, 40);
+            _box.TextChanged += delegate
+            {
+                if (_suppress) return;
+                if (_showingPlaceholder)
+                {
+                    if (_box.Text == _placeholder) return;
+                    _showingPlaceholder = false;
+                    _box.ForeColor = Color.FromArgb(40, 40, 40);
+                }
+                if (_box.Text.Length == 0 && !_box.Focused)
+                {
+                    ShowPlaceholder();
+                    if (QueryChanged != null) QueryChanged(this, EventArgs.Empty);
+                    return;
+                }
+                Invalidate();
+                if (QueryChanged != null) QueryChanged(this, EventArgs.Empty);
+            };
+            _box.GotFocus += delegate
+            {
+                if (_showingPlaceholder)
+                {
+                    _suppress = true;
+                    _showingPlaceholder = false;
+                    _box.Text = "";
+                    _box.ForeColor = Color.FromArgb(40, 40, 40);
+                    _suppress = false;
+                }
+            };
+            _box.LostFocus += delegate
+            {
+                if (_box.Text.Length == 0) ShowPlaceholder();
+            };
+            Controls.Add(_box);
+            ShowPlaceholder();
+        }
+
+        void ShowPlaceholder()
+        {
+            _suppress = true;
+            _showingPlaceholder = true;
+            _box.Text = _placeholder;
+            _box.ForeColor = Color.FromArgb(160, 160, 160);
+            _suppress = false;
+            Invalidate();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            _box.Width = Math.Max(10, Width - 76);
+            _box.Top = Math.Max(0, (Height - _box.PreferredHeight) / 2 - 1);
+            _box.Left = 36;
+            _clearRect = new Rectangle(Width - 30, (Height - 20) / 2, 20, 20);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var path = ImageUtil.Round(new Rectangle(0, 0, Width - 1, Height - 1), 9))
+            using (var b = new SolidBrush(BackColor))
+            {
+                g.FillPath(b, path);
+                if (Focused || _box.Focused)
+                    using (var pen = new Pen(Color.FromArgb(7, 193, 96), 1.2f)) g.DrawPath(pen, path);
+            }
+            using (var pen = new Pen(Color.FromArgb(140, 145, 150), 1.7f))
+            {
+                g.DrawEllipse(pen, 13, Height / 2 - 8, 12, 12);
+                g.DrawLine(pen, 24, Height / 2 + 3, 29, Height / 2 + 8);
+            }
+            if (!_showingPlaceholder)
+            {
+                TextRenderer.DrawText(g, "×", _fClear, _clearRect, Color.FromArgb(150, 150, 150),
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (!_showingPlaceholder && _box.Text.Length > 0 && _clearRect.Contains(e.Location))
+            {
+                _box.Text = "";
+                ShowPlaceholder();
+            }
+            _box.Focus();
+        }
+    }
+
+    class FlatButton : Control
+    {
+        public bool Primary;
+        public int Radius = 8;
+        bool _hover, _down;
+
+        public FlatButton()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Cursor = Cursors.Hand;
+            Font = new Font("Microsoft YaHei UI", 9f);
+            Size = new Size(88, 32);
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; _down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { _down = true; Invalidate(); base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { _down = false; Invalidate(); base.OnMouseUp(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Color fill = Primary ? Color.FromArgb(7, 193, 96) : Color.FromArgb(244, 245, 247);
+            Color text = Primary ? Color.White : Color.FromArgb(70, 70, 70);
+            if (!Enabled) { fill = Color.FromArgb(235, 235, 235); text = Color.FromArgb(170, 170, 170); }
+            else if (_down && Primary) fill = Color.FromArgb(6, 170, 85);
+            else if (_hover && Primary) fill = Color.FromArgb(8, 205, 102);
+            else if (_hover) fill = Color.FromArgb(236, 238, 241);
+            using (var path = ImageUtil.Round(new Rectangle(0, 0, Width - 1, Height - 1), Radius))
+            using (var b = new SolidBrush(fill))
+                g.FillPath(b, path);
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(0, 0, Width, Height), text,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+    }
+
+    class EmojiTile : Control
+    {
+        public EmojiItem Item;
+        public int Index;
+        public MainForm Owner;
+        bool _hover;
+        Font _fCap = new Font("Microsoft YaHei UI", 8f);
+        Font _fPh = new Font("Microsoft YaHei UI", 10f);
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _fCap.Dispose();
+                _fPh.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        public EmojiTile(EmojiItem item, int index, MainForm owner)
+        {
+            Item = item;
+            Index = index;
+            Owner = owner;
+            Size = new Size(90, 86);
+            BackColor = Color.White;
+            Cursor = Cursors.Hand;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnClick(EventArgs e)
+        {
+            Item.Selected = !Item.Selected;
+            Invalidate();
+            if (Owner != null) Owner.OnItemSelectionChanged();
+            base.OnClick(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            if (_hover)
+                using (var b = new SolidBrush(Color.FromArgb(247, 250, 247))) g.FillRectangle(b, ClientRectangle);
+
+            Rectangle imgRect = new Rectangle((Width - 56) / 2, 4, 56, 56);
+            Image img = Item.GetPreview();
+            if (img != null)
+            {
+                using (var path = ImageUtil.Round(imgRect, 8))
+                {
+                    var old = g.Clip;
+                    g.SetClip(path);
+                    using (var b = new SolidBrush(Color.FromArgb(246, 247, 248))) g.FillRectangle(b, imgRect);
+                    float scale = Math.Min((float)imgRect.Width / img.Width, (float)imgRect.Height / img.Height);
+                    int w = Math.Max(1, (int)(img.Width * scale)), h = Math.Max(1, (int)(img.Height * scale));
+                    g.DrawImage(img, imgRect.X + (imgRect.Width - w) / 2, imgRect.Y + (imgRect.Height - h) / 2, w, h);
+                    g.Clip = old;
+                }
+            }
+            else
+            {
+                using (var b = new SolidBrush(Color.FromArgb(242, 243, 245))) g.FillRectangle(b, imgRect);
+                TextRenderer.DrawText(g, "动", _fPh, imgRect, Color.FromArgb(170, 170, 170),
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
+
+            string label = Item.Caption;
+            if (string.IsNullOrEmpty(label)) label = string.Format("{0:000}", Index);
+            TextRenderer.DrawText(g, label, _fCap,
+                new Rectangle(2, 62, Width - 4, 20), Color.FromArgb(90, 90, 90),
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+
+            DrawCheck(g, new Rectangle(3, 3, 15, 15), Item.Selected);
+        }
+
+        public static void DrawCheck(Graphics g, Rectangle r, bool on)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            if (on)
+            {
+                using (var path = ImageUtil.Round(r, 4))
+                using (var b = new SolidBrush(Color.FromArgb(7, 193, 96)))
+                    g.FillPath(b, path);
+                using (var pen = new Pen(Color.White, 1.8f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                {
+                    g.DrawLines(pen, new Point[] {
+                        new Point(r.X + 4, r.Y + 8),
+                        new Point(r.X + 7, r.Y + 11),
+                        new Point(r.X + 12, r.Y + 5)
+                    });
+                }
+            }
+            else
+            {
+                using (var path = ImageUtil.Round(r, 4))
+                using (var pen = new Pen(Color.FromArgb(190, 195, 200), 1.3f))
+                using (var b = new SolidBrush(Color.White))
+                {
+                    g.FillPath(b, path);
+                    g.DrawPath(pen, path);
+                }
+            }
+        }
+    }
+
+    class PackCard : Panel
+    {
+        public EmojiPack Pack;
+        MainForm _owner;
+        bool _expanded;
+        List<EmojiTile> _tiles = new List<EmojiTile>();
+        const int HeaderH = 78;
+        Font _fName = new Font("Microsoft YaHei UI", 11.5f, FontStyle.Bold);
+        Font _fSub = new Font("Microsoft YaHei UI", 8.5f);
+
+        public bool Expanded { get { return _expanded; } }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _fName.Dispose();
+                _fSub.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        public PackCard(EmojiPack pack, MainForm owner)
+        {
+            Pack = pack;
+            _owner = owner;
+            BackColor = Color.FromArgb(247, 248, 249);
+            Margin = new Padding(0, 0, 0, 10);
+            Height = HeaderH;
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        public void Toggle()
+        {
+            _expanded = !_expanded;
+            BuildTiles();
+            Invalidate();
+            if (_owner != null) _owner.OnCardExpanded(this);
+        }
+
+        public void RefreshState()
+        {
+            foreach (var t in _tiles) t.Invalidate();
+            Invalidate();
+        }
+
+        void BuildTiles()
+        {
+            foreach (var t in _tiles) { Controls.Remove(t); t.Dispose(); }
+            _tiles.Clear();
+
+            if (!_expanded)
+            {
+                Height = HeaderH;
+                return;
+            }
+
+            int pad = 18;
+            int tileW = 90, tileH = 86;
+            int count = Pack.Items.Count;
+            int cols = Math.Max(1, (Width - pad * 2) / tileW);
+            int rows = (count + cols - 1) / cols;
+            for (int i = 0; i < count; i++)
+            {
+                var tile = new EmojiTile(Pack.Items[i], i + 1, _owner);
+                tile.Location = new Point(pad + (i % cols) * tileW, HeaderH + 8 + (i / cols) * tileH);
+                Controls.Add(tile);
+                _tiles.Add(tile);
+            }
+            Height = HeaderH + 8 + Math.Max(1, rows) * tileH + 10;
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (_expanded) BuildTiles();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            var card = new Rectangle(0, 0, Width - 1, (_expanded ? Height : HeaderH) - 1);
+            using (var path = ImageUtil.Round(card, 12))
+            using (var b = new SolidBrush(Color.White))
+            using (var pen = new Pen(Color.FromArgb(236, 238, 240)))
+            {
+                g.FillPath(b, path);
+                g.DrawPath(pen, path);
+            }
+            if (_expanded)
+            {
+                using (var pen = new Pen(Color.FromArgb(243, 245, 247)))
+                    g.DrawLine(pen, 18, HeaderH - 1, Width - 18, HeaderH - 1);
+            }
+
+            // checkbox
+            int sel = Pack.SelectedCount;
+            int total = Pack.Items.Count;
+            var cb = new Rectangle(20, 28, 20, 20);
+            if (sel == total) EmojiTile.DrawCheck(g, cb, true);
+            else if (sel == 0) EmojiTile.DrawCheck(g, cb, false);
+            else
+            {
+                using (var path = ImageUtil.Round(cb, 5))
+                using (var b = new SolidBrush(Color.FromArgb(7, 193, 96)))
+                    g.FillPath(b, path);
+                using (var pen = new Pen(Color.White, 2f))
+                    g.DrawLine(pen, cb.X + 5, cb.Y + 10, cb.X + 15, cb.Y + 10);
+            }
+
+            // preview
+            var pr = new Rectangle(54, 17, 44, 44);
+            Image img = Pack.GetPreview();
+            using (var path = ImageUtil.Round(pr, 10))
+            {
+                var old = g.Clip;
+                g.SetClip(path);
+                using (var b = new SolidBrush(Color.FromArgb(246, 247, 248))) g.FillRectangle(b, pr);
+                if (img != null)
+                {
+                    float scale = Math.Min((float)pr.Width / img.Width, (float)pr.Height / img.Height);
+                    int w = Math.Max(1, (int)(img.Width * scale)), h = Math.Max(1, (int)(img.Height * scale));
+                    g.DrawImage(img, pr.X + (pr.Width - w) / 2, pr.Y + (pr.Height - h) / 2, w, h);
+                }
+                g.Clip = old;
+            }
+
+            var nameRect = new Rectangle(112, 14, Width - 240, 26);
+            TextRenderer.DrawText(g, Pack.Name, _fName,
+                nameRect, Color.FromArgb(30, 30, 30), TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            TextRenderer.DrawText(g, Pack.Subtitle, _fSub,
+                new Rectangle(113, 40, Width - 240, 20), Color.FromArgb(150, 150, 150),
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+
+            string count = sel + "/" + total;
+            TextRenderer.DrawText(g, count, _fSub,
+                new Rectangle(Width - 150, 28, 80, 20), Color.FromArgb(150, 150, 150),
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+            // chevron
+            var c = new Point(Width - 34, 39);
+            using (var pen = new Pen(Color.FromArgb(140, 145, 150), 1.8f))
+            {
+                if (_expanded)
+                {
+                    g.DrawLines(pen, new Point[] { new Point(c.X - 4, c.Y + 2), new Point(c.X, c.Y - 2), new Point(c.X + 4, c.Y + 2) });
+                }
+                else
+                {
+                    g.DrawLines(pen, new Point[] { new Point(c.X - 4, c.Y - 2), new Point(c.X, c.Y + 2), new Point(c.X + 4, c.Y - 2) });
+                }
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.X <= 50 && e.Y <= 60)
+            {
+                bool all = Pack.SelectedCount == Pack.Items.Count;
+                foreach (var it in Pack.Items) it.Selected = !all;
+                if (_owner != null) _owner.OnItemSelectionChanged();
+                RefreshState();
+                return;
+            }
+            if (e.Y < HeaderH) Toggle();
+        }
+    }
+
+    // ==================== 主窗口 ====================
+
+    class MainForm : Form
+    {
+        FlowLayoutPanel _flow;
+        SearchBox _search;
+        Label _status;
+        Label _count;
+        TextBox _pathBox;
+        FlatButton _exportBtn;
+        FlatButton _openBtn;
+        ProgressBar _progress;
+        Panel _bottom;
+        List<PackCard> _cards = new List<PackCard>();
+        ScanResult _result;
+        string _outputDir;
+        bool _scanning;
+        bool _exporting;
+
+        public MainForm()
+        {
+            Text = "微信表情导出 · 轻量版";
+            StartPosition = FormStartPosition.CenterScreen;
+            ClientSize = new Size(920, 690);
+            MinimumSize = new Size(760, 560);
+            BackColor = Color.White;
+            Font = new Font("Microsoft YaHei UI", 9f);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            DoubleBuffered = true;
+            _outputDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "微信表情导出");
+            TrySetIcon();
+
+            var header = new Panel();
+            header.Dock = DockStyle.Top;
+            header.Height = 132;
+            header.Width = ClientSize.Width;
+            header.BackColor = Color.White;
+            header.Paint += delegate(object s, PaintEventArgs e)
+            {
+                using (var pen = new Pen(Color.FromArgb(238, 239, 241)))
+                    e.Graphics.DrawLine(pen, 0, header.Height - 1, header.Width, header.Height - 1);
+            };
+            Controls.Add(header);
+
+            var title = new Label();
+            title.Text = "微信表情导出";
+            title.Font = new Font("Microsoft YaHei UI", 18f, FontStyle.Bold);
+            title.ForeColor = Color.FromArgb(25, 25, 25);
+            title.AutoSize = true;
+            title.Location = new Point(24, 18);
+            header.Controls.Add(title);
+
+            _status = new Label();
+            _status.Text = "正在读取微信表情…";
+            _status.Font = new Font("Microsoft YaHei UI", 9f);
+            _status.ForeColor = Color.FromArgb(150, 150, 150);
+            _status.AutoSize = false;
+            _status.Location = new Point(26, 55);
+            _status.Size = new Size(600, 22);
+            header.Controls.Add(_status);
+
+            _search = new SearchBox();
+            _search.Location = new Point(24, 84);
+            _search.Size = new Size(360, 36);
+            _search.QueryChanged += delegate { ApplyFilter(); };
+            header.Controls.Add(_search);
+
+            var selectAll = new FlatButton();
+            selectAll.Text = "全选";
+            selectAll.Size = new Size(66, 32);
+            selectAll.Location = new Point(header.Width - 250, 86);
+            selectAll.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            selectAll.Click += delegate { SetAllSelected(true); };
+            header.Controls.Add(selectAll);
+
+            var selectNone = new FlatButton();
+            selectNone.Text = "全不选";
+            selectNone.Size = new Size(74, 32);
+            selectNone.Location = new Point(header.Width - 178, 86);
+            selectNone.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            selectNone.Click += delegate { SetAllSelected(false); };
+            header.Controls.Add(selectNone);
+
+            var refresh = new FlatButton();
+            refresh.Text = "刷新";
+            refresh.Size = new Size(62, 32);
+            refresh.Location = new Point(header.Width - 98, 86);
+            refresh.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            refresh.Click += delegate { StartScan(); };
+            header.Controls.Add(refresh);
+
+            _flow = new BufferedFlowPanel();
+            _flow.Dock = DockStyle.Fill;
+            _flow.FlowDirection = FlowDirection.TopDown;
+            _flow.WrapContents = false;
+            _flow.AutoScroll = true;
+            _flow.TabStop = true;
+            _flow.BackColor = Color.FromArgb(247, 248, 249);
+            _flow.Padding = new Padding(20, 18, 20, 20);
+            _flow.Resize += delegate { ResizeCards(); };
+            Controls.Add(_flow);
+            _flow.BringToFront();
+
+            _bottom = new Panel();
+            _bottom.Dock = DockStyle.Bottom;
+            _bottom.Height = 78;
+            _bottom.Width = ClientSize.Width;
+            _bottom.BackColor = Color.White;
+            _bottom.Paint += delegate(object s, PaintEventArgs e)
+            {
+                using (var pen = new Pen(Color.FromArgb(238, 239, 241)))
+                    e.Graphics.DrawLine(pen, 0, 0, _bottom.Width, 0);
+            };
+            Controls.Add(_bottom);
+
+            var outLabel = new Label();
+            outLabel.Text = "输出到";
+            outLabel.AutoSize = true;
+            outLabel.ForeColor = Color.FromArgb(130, 130, 130);
+            outLabel.Location = new Point(24, 30);
+            _bottom.Controls.Add(outLabel);
+
+            var pathPanel = new Panel();
+            pathPanel.BackColor = Color.FromArgb(245, 246, 248);
+            pathPanel.Location = new Point(82, 22);
+            pathPanel.Size = new Size(_bottom.Width - 430, 34);
+            pathPanel.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
+            _bottom.Controls.Add(pathPanel);
+
+            _pathBox = new TextBox();
+            _pathBox.ReadOnly = true;
+            _pathBox.BorderStyle = BorderStyle.None;
+            _pathBox.BackColor = Color.FromArgb(245, 246, 248);
+            _pathBox.ForeColor = Color.FromArgb(70, 70, 70);
+            _pathBox.Location = new Point(10, 8);
+            _pathBox.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
+            _pathBox.Text = _outputDir;
+            pathPanel.Controls.Add(_pathBox);
+            _pathBox.Width = pathPanel.Width - 20;
+            pathPanel.Resize += delegate { _pathBox.Width = pathPanel.Width - 20; };
+
+            var changeBtn = new FlatButton();
+            changeBtn.Text = "更改";
+            changeBtn.Size = new Size(56, 30);
+            changeBtn.Location = new Point(_bottom.Width - 340, 24);
+            changeBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            changeBtn.Click += delegate { ChooseFolder(); };
+            _bottom.Controls.Add(changeBtn);
+
+            _openBtn = new FlatButton();
+            _openBtn.Text = "打开文件夹";
+            _openBtn.Size = new Size(92, 30);
+            _openBtn.Location = new Point(_bottom.Width - 276, 24);
+            _openBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _openBtn.Enabled = false;
+            _openBtn.Click += delegate { OpenFolder(); };
+            _bottom.Controls.Add(_openBtn);
+
+            _exportBtn = new FlatButton();
+            _exportBtn.Primary = true;
+            _exportBtn.Text = "导出";
+            _exportBtn.Size = new Size(150, 36);
+            _exportBtn.Location = new Point(_bottom.Width - 170, 20);
+            _exportBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _exportBtn.Enabled = false;
+            _exportBtn.Click += delegate { StartExport(); };
+            _bottom.Controls.Add(_exportBtn);
+
+            _count = new Label();
+            _count.AutoSize = true;
+            _count.Font = new Font("Microsoft YaHei UI", 8.5f);
+            _count.ForeColor = Color.FromArgb(150, 150, 150);
+            _count.Location = new Point(84, 57);
+            _bottom.Controls.Add(_count);
+
+            _progress = new ProgressBar();
+            _progress.Style = ProgressBarStyle.Marquee;
+            _progress.MarqueeAnimationSpeed = 22;
+            _progress.Size = new Size(130, 4);
+            _progress.Location = new Point(_bottom.Width - 170, 62);
+            _progress.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _progress.Visible = false;
+            _bottom.Controls.Add(_progress);
+
+            Load += delegate
+            {
+                StartScan();
+                BeginInvoke(new Action(delegate { _flow.Focus(); }));
+            };
+        }
+
+        void TrySetIcon()
+        {
+            try
+            {
+                var bmp = new Bitmap(32, 32);
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.Clear(Color.Transparent);
+                    using (var b = new SolidBrush(Color.FromArgb(7, 193, 96)))
+                        g.FillEllipse(b, 1, 1, 30, 30);
+                    using (var pen = new Pen(Color.White, 2f))
+                    {
+                        g.DrawArc(pen, 9, 9, 14, 12, 20, 140);
+                        g.DrawEllipse(pen, 11, 12, 2, 2);
+                        g.DrawEllipse(pen, 19, 12, 2, 2);
+                    }
+                }
+                Icon = Icon.FromHandle(bmp.GetHicon());
+            }
+            catch { }
+        }
+
+        void ChooseFolder()
+        {
+            using (var dlg = new FolderBrowserDialog())
+            {
+                dlg.Description = "选择导出目录";
+                dlg.SelectedPath = _outputDir;
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    _outputDir = dlg.SelectedPath;
+                    _pathBox.Text = _outputDir;
+                }
+            }
+        }
+
+        void OpenFolder()
+        {
+            try { Process.Start("explorer.exe", _outputDir); }
+            catch { }
+        }
+
+        // ---------- 扫描 ----------
+
+        void StartScan()
+        {
+            if (_scanning || _exporting) return;
+            _scanning = true;
+            _exportBtn.Enabled = false;
+            _status.Text = "正在读取微信表情…";
+            foreach (var c in _cards) c.Dispose();
+            _cards.Clear();
+            _flow.Controls.Clear();
+            _flow.Refresh();
+
+            var th = new Thread(delegate()
+            {
+                try
+                {
+                    var result = Scanner.Scan(delegate(string msg) { Post(delegate { _status.Text = msg; }); });
+                    Post(delegate { OnScanned(result); });
+                }
+                catch (Exception ex)
+                {
+                    Post(delegate { OnScanError(ex.Message); });
+                }
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        void Post(Action a)
+        {
+            try { BeginInvoke(a); }
+            catch { }
+        }
+
+        void OnScanned(ScanResult result)
+        {
+            _scanning = false;
+            _result = result;
+            foreach (var pack in result.Packs)
+            {
+                var card = new PackCard(pack, this);
+                _cards.Add(card);
+                _flow.Controls.Add(card);
+            }
+            ResizeCards();
+            int total = 0;
+            foreach (var p in result.Packs) total += p.Items.Count;
+            int packs = 0;
+            foreach (var p in result.Packs) if (!p.IsMine) packs++;
+            _status.Text = string.Format("账号 {0} · {1} 个合集 · 我的表情 {2} 个 · 共 {3} 个", result.Account, packs, result.MineCount, total);
+            _exportBtn.Enabled = true;
+            _progress.Visible = false;
+            ApplyFilter();
+            UpdateCounts();
+        }
+
+        void OnScanError(string message)
+        {
+            _scanning = false;
+            _status.Text = "读取失败";
+            _exportBtn.Enabled = false;
+            MessageBox.Show(this, message, "微信表情导出", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
+        void ResizeCards()
+        {
+            int width = _flow.ClientSize.Width - _flow.Padding.Horizontal - 22;
+            if (width < 300) width = 300;
+            foreach (var c in _cards) c.Width = width;
+        }
+
+        void ApplyFilter()
+        {
+            string q = _search.Query.Trim();
+            foreach (var c in _cards)
+            {
+                bool show;
+                if (q.Length == 0) show = true;
+                else show = c.Pack.Name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0;
+                c.Visible = show;
+            }
+            _flow.PerformLayout();
+        }
+
+        void SetAllSelected(bool value)
+        {
+            if (_result == null) return;
+            foreach (var p in _result.Packs)
+                foreach (var it in p.Items) it.Selected = value;
+            foreach (var c in _cards) c.RefreshState();
+            UpdateCounts();
+        }
+
+        public void OnItemSelectionChanged()
+        {
+            foreach (var c in _cards) c.RefreshState();
+            UpdateCounts();
+        }
+
+        public void OnCardExpanded(PackCard card)
+        {
+            // 展开后让它完整显形
+            if (card.Expanded) _flow.ScrollControlIntoView(card);
+        }
+
+        void UpdateCounts()
+        {
+            if (_result == null) return;
+            int total = 0, sel = 0;
+            foreach (var p in _result.Packs)
+            {
+                total += p.Items.Count;
+                sel += p.SelectedCount;
+            }
+            _count.Text = string.Format("已选 {0} / {1} 个表情", sel, total);
+            _exportBtn.Text = string.Format("导出 ({0})", sel);
+            _exportBtn.Enabled = sel > 0 && !_scanning && !_exporting;
+        }
+
+        // ---------- 导出 ----------
+
+        void StartExport()
+        {
+            if (_result == null || _exporting) return;
+            int total = 0;
+            foreach (var p in _result.Packs) total += p.SelectedCount;
+            if (total == 0)
+            {
+                MessageBox.Show(this, "请先选择要导出的表情。", "微信表情导出", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            try { Directory.CreateDirectory(_outputDir); }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "无法创建输出目录：\n" + ex.Message, "微信表情导出", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            _exporting = true;
+            _exportBtn.Enabled = false;
+            _progress.Visible = true;
+            _status.Text = "正在导出…";
+
+            var th = new Thread(delegate()
+            {
+                int failed;
+                try
+                {
+                    int ok = Exporter.Export(_result.Packs, _outputDir, delegate(int done, int all, string name)
+                    {
+                        Post(delegate { _status.Text = string.Format("正在导出 {0}/{1}  ·  {2}", done, all, name); });
+                    }, out failed);
+                    Post(delegate { OnExportDone(ok, failed); });
+                }
+                catch (Exception ex)
+                {
+                    Post(delegate
+                    {
+                        _exporting = false;
+                        _progress.Visible = false;
+                        _exportBtn.Enabled = true;
+                        _status.Text = "导出失败";
+                        MessageBox.Show(this, ex.Message, "微信表情导出", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    });
+                }
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        void OnExportDone(int ok, int failed)
+        {
+            _exporting = false;
+            _progress.Visible = false;
+            _openBtn.Enabled = true;
+            _status.Text = failed > 0
+                ? string.Format("导出完成：成功 {0} 个，失败 {1} 个 → {2}", ok, failed, _outputDir)
+                : string.Format("导出完成：共 {0} 个文件 → {1}", ok, _outputDir);
+            if (Exporter.LastRawWxgf > 0)
+                _status.Text += string.Format("（{0} 个动图未转码，已保存为 .wxgf）", Exporter.LastRawWxgf);
+            UpdateCounts();
+        }
+    }
+
+    class BufferedFlowPanel : FlowLayoutPanel
+    {
+        public BufferedFlowPanel()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer, true);
+        }
+    }
+
+    static class Program
+    {
+        [STAThread]
+        static void Main()
+        {
+            try { Native.SetProcessDPIAware(); } catch { }
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new MainForm());
+        }
+    }
+}
