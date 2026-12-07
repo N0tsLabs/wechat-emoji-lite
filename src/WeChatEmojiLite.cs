@@ -1644,15 +1644,16 @@ namespace WeChatEmojiLite
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
+            float s = g.DpiX / 96f;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             if (_hover)
                 using (var b = new SolidBrush(Color.FromArgb(247, 250, 247))) g.FillRectangle(b, ClientRectangle);
 
-            Rectangle imgRect = new Rectangle((Width - 56) / 2, 4, 56, 56);
+            Rectangle imgRect = new Rectangle((Width - (int)(56 * s)) / 2, (int)(4 * s), (int)(56 * s), (int)(56 * s));
             Image img = Item.GetPreview();
             if (img != null)
             {
-                using (var path = ImageUtil.Round(imgRect, 8))
+                using (var path = ImageUtil.Round(imgRect, (int)(8 * s)))
                 {
                     var old = g.Clip;
                     g.SetClip(path);
@@ -1673,33 +1674,34 @@ namespace WeChatEmojiLite
             string label = Item.Caption;
             if (string.IsNullOrEmpty(label)) label = string.Format("{0:000}", Index);
             TextRenderer.DrawText(g, label, _fCap,
-                new Rectangle(2, 62, Width - 4, 20), Color.FromArgb(90, 90, 90),
+                new Rectangle((int)(2 * s), (int)(62 * s), Width - (int)(4 * s), (int)(20 * s)), Color.FromArgb(90, 90, 90),
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
 
-            DrawCheck(g, new Rectangle(3, 3, 15, 15), Item.Selected);
+            DrawCheck(g, new Rectangle((int)(3 * s), (int)(3 * s), (int)(15 * s), (int)(15 * s)), Item.Selected);
         }
 
         public static void DrawCheck(Graphics g, Rectangle r, bool on)
         {
+            float s = g.DpiX / 96f;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             if (on)
             {
-                using (var path = ImageUtil.Round(r, 4))
+                using (var path = ImageUtil.Round(r, (int)(4 * s)))
                 using (var b = new SolidBrush(Color.FromArgb(7, 193, 96)))
                     g.FillPath(b, path);
-                using (var pen = new Pen(Color.White, 1.8f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                using (var pen = new Pen(Color.White, 1.8f * s) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                 {
                     g.DrawLines(pen, new Point[] {
-                        new Point(r.X + 4, r.Y + 8),
-                        new Point(r.X + 7, r.Y + 11),
-                        new Point(r.X + 12, r.Y + 5)
+                        new Point(r.X + (int)(4 * s), r.Y + (int)(8 * s)),
+                        new Point(r.X + (int)(7 * s), r.Y + (int)(11 * s)),
+                        new Point(r.X + (int)(12 * s), r.Y + (int)(5 * s))
                     });
                 }
             }
             else
             {
-                using (var path = ImageUtil.Round(r, 4))
-                using (var pen = new Pen(Color.FromArgb(190, 195, 200), 1.3f))
+                using (var path = ImageUtil.Round(r, (int)(4 * s)))
+                using (var pen = new Pen(Color.FromArgb(190, 195, 200), 1.3f * s))
                 using (var b = new SolidBrush(Color.White))
                 {
                     g.FillPath(b, path);
@@ -1737,7 +1739,9 @@ namespace WeChatEmojiLite
             _owner = owner;
             BackColor = Color.FromArgb(247, 248, 249);
             Margin = new Padding(0, 0, 0, 10);
-            Height = HeaderH;
+            float s;
+            using (var g = CreateGraphics()) s = g.DpiX / 96f;
+            Height = (int)Math.Round(HeaderH * s);
             DoubleBuffered = true;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         }
@@ -1761,25 +1765,30 @@ namespace WeChatEmojiLite
             foreach (var t in _tiles) { Controls.Remove(t); t.Dispose(); }
             _tiles.Clear();
 
+            float s;
+            using (var g = CreateGraphics()) s = g.DpiX / 96f;
+
             if (!_expanded)
             {
-                Height = HeaderH;
+                Height = (int)Math.Round(HeaderH * s);
                 return;
             }
 
-            int pad = 18;
-            int tileW = 90, tileH = 86;
+            int pad = (int)Math.Round(18 * s);
+            int tileW = (int)Math.Round(90 * s);
+            int tileH = (int)Math.Round(86 * s);
             int count = Pack.Items.Count;
             int cols = Math.Max(1, (Width - pad * 2) / tileW);
             int rows = (count + cols - 1) / cols;
             for (int i = 0; i < count; i++)
             {
                 var tile = new EmojiTile(Pack.Items[i], i + 1, _owner);
-                tile.Location = new Point(pad + (i % cols) * tileW, HeaderH + 8 + (i / cols) * tileH);
+                tile.Size = new Size(tileW, tileH);
+                tile.Location = new Point(pad + (i % cols) * tileW, (int)Math.Round(HeaderH * s) + (int)Math.Round(8 * s) + (i / cols) * tileH);
                 Controls.Add(tile);
                 _tiles.Add(tile);
             }
-            Height = HeaderH + 8 + Math.Max(1, rows) * tileH + 10;
+            Height = (int)Math.Round(HeaderH * s) + (int)Math.Round(8 * s) + Math.Max(1, rows) * tileH + (int)Math.Round(10 * s);
         }
 
         protected override void OnResize(EventArgs e)
@@ -1791,10 +1800,11 @@ namespace WeChatEmojiLite
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
+            float s = g.DpiX / 96f;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-            var card = new Rectangle(0, 0, Width - 1, (_expanded ? Height : HeaderH) - 1);
-            using (var path = ImageUtil.Round(card, 12))
+            var card = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (var path = ImageUtil.Round(card, (int)Math.Round(12 * s)))
             using (var b = new SolidBrush(Color.White))
             using (var pen = new Pen(Color.FromArgb(236, 238, 240)))
             {
@@ -1803,29 +1813,30 @@ namespace WeChatEmojiLite
             }
             if (_expanded)
             {
+                int headerH = (int)Math.Round(HeaderH * s);
                 using (var pen = new Pen(Color.FromArgb(243, 245, 247)))
-                    g.DrawLine(pen, 18, HeaderH - 1, Width - 18, HeaderH - 1);
+                    g.DrawLine(pen, (int)Math.Round(18 * s), headerH - 1, Width - (int)Math.Round(18 * s), headerH - 1);
             }
 
             // checkbox
             int sel = Pack.SelectedCount;
             int total = Pack.Items.Count;
-            var cb = new Rectangle(20, 28, 20, 20);
+            var cb = new Rectangle((int)Math.Round(20 * s), (int)Math.Round(28 * s), (int)Math.Round(20 * s), (int)Math.Round(20 * s));
             if (sel == total) EmojiTile.DrawCheck(g, cb, true);
             else if (sel == 0) EmojiTile.DrawCheck(g, cb, false);
             else
             {
-                using (var path = ImageUtil.Round(cb, 5))
+                using (var path = ImageUtil.Round(cb, (int)Math.Round(5 * s)))
                 using (var b = new SolidBrush(Color.FromArgb(7, 193, 96)))
                     g.FillPath(b, path);
-                using (var pen = new Pen(Color.White, 2f))
-                    g.DrawLine(pen, cb.X + 5, cb.Y + 10, cb.X + 15, cb.Y + 10);
+                using (var pen = new Pen(Color.White, 2f * s))
+                    g.DrawLine(pen, cb.X + (int)Math.Round(5 * s), cb.Y + (int)Math.Round(10 * s), cb.X + (int)Math.Round(15 * s), cb.Y + (int)Math.Round(10 * s));
             }
 
             // preview
-            var pr = new Rectangle(54, 17, 44, 44);
+            var pr = new Rectangle((int)Math.Round(54 * s), (int)Math.Round(17 * s), (int)Math.Round(44 * s), (int)Math.Round(44 * s));
             Image img = Pack.GetPreview();
-            using (var path = ImageUtil.Round(pr, 10))
+            using (var path = ImageUtil.Round(pr, (int)Math.Round(10 * s)))
             {
                 var old = g.Clip;
                 g.SetClip(path);
@@ -1839,29 +1850,30 @@ namespace WeChatEmojiLite
                 g.Clip = old;
             }
 
-            var nameRect = new Rectangle(112, 14, Width - 240, 26);
+            var nameRect = new Rectangle((int)Math.Round(112 * s), (int)Math.Round(14 * s), Width - (int)Math.Round(240 * s), (int)Math.Round(26 * s));
             TextRenderer.DrawText(g, Pack.Name, _fName,
                 nameRect, Color.FromArgb(30, 30, 30), TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
             TextRenderer.DrawText(g, Pack.Subtitle, _fSub,
-                new Rectangle(113, 40, Width - 240, 20), Color.FromArgb(150, 150, 150),
+                new Rectangle((int)Math.Round(113 * s), (int)Math.Round(40 * s), Width - (int)Math.Round(240 * s), (int)Math.Round(20 * s)), Color.FromArgb(150, 150, 150),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
 
             string count = sel + "/" + total;
             TextRenderer.DrawText(g, count, _fSub,
-                new Rectangle(Width - 150, 28, 80, 20), Color.FromArgb(150, 150, 150),
+                new Rectangle(Width - (int)Math.Round(150 * s), (int)Math.Round(28 * s), (int)Math.Round(80 * s), (int)Math.Round(20 * s)), Color.FromArgb(150, 150, 150),
                 TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
             // chevron
-            var c = new Point(Width - 34, 39);
-            using (var pen = new Pen(Color.FromArgb(140, 145, 150), 1.8f))
+            var c = new Point(Width - (int)Math.Round(34 * s), (int)Math.Round(39 * s));
+            using (var pen = new Pen(Color.FromArgb(140, 145, 150), 1.8f * s))
             {
+                int dx = (int)Math.Round(4 * s), dy = (int)Math.Round(2 * s);
                 if (_expanded)
                 {
-                    g.DrawLines(pen, new Point[] { new Point(c.X - 4, c.Y + 2), new Point(c.X, c.Y - 2), new Point(c.X + 4, c.Y + 2) });
+                    g.DrawLines(pen, new Point[] { new Point(c.X - dx, c.Y + dy), new Point(c.X, c.Y - dy), new Point(c.X + dx, c.Y + dy) });
                 }
                 else
                 {
-                    g.DrawLines(pen, new Point[] { new Point(c.X - 4, c.Y - 2), new Point(c.X, c.Y + 2), new Point(c.X + 4, c.Y - 2) });
+                    g.DrawLines(pen, new Point[] { new Point(c.X - dx, c.Y - dy), new Point(c.X, c.Y + dy), new Point(c.X + dx, c.Y - dy) });
                 }
             }
         }
@@ -1869,7 +1881,9 @@ namespace WeChatEmojiLite
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            if (e.X <= 50 && e.Y <= 60)
+            float s;
+            using (var g = CreateGraphics()) s = g.DpiX / 96f;
+            if (e.X <= 50 * s && e.Y <= 60 * s)
             {
                 bool all = Pack.SelectedCount == Pack.Items.Count;
                 foreach (var it in Pack.Items) it.Selected = !all;
