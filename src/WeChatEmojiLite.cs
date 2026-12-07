@@ -1938,20 +1938,22 @@ namespace WeChatEmojiLite
             _status.Font = new Font("Microsoft YaHei UI", 9f);
             _status.ForeColor = Color.FromArgb(150, 150, 150);
             _status.AutoSize = false;
-            _status.Location = new Point(26, 55);
-            _status.Size = new Size(600, 22);
+            _status.AutoEllipsis = true;
+            _status.Size = new Size(ClientSize.Width - 52, 22);
+            _status.Location = new Point(26, title.Top + title.PreferredHeight + 8);
             header.Controls.Add(_status);
 
             _search = new SearchBox();
-            _search.Location = new Point(24, 84);
+            _search.Location = new Point(24, _status.Bottom + 10);
             _search.Size = new Size(360, 36);
             _search.QueryChanged += delegate { ApplyFilter(); };
             header.Controls.Add(_search);
+            header.Height = _search.Bottom + 16;
 
             var selectAll = new FlatButton();
             selectAll.Text = "全选";
             selectAll.Size = new Size(66, 32);
-            selectAll.Location = new Point(header.Width - 250, 86);
+            selectAll.Location = new Point(header.Width - 250, _search.Top + 2);
             selectAll.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             selectAll.Click += delegate { SetAllSelected(true); };
             header.Controls.Add(selectAll);
@@ -1959,7 +1961,7 @@ namespace WeChatEmojiLite
             var selectNone = new FlatButton();
             selectNone.Text = "全不选";
             selectNone.Size = new Size(74, 32);
-            selectNone.Location = new Point(header.Width - 178, 86);
+            selectNone.Location = new Point(header.Width - 178, _search.Top + 2);
             selectNone.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             selectNone.Click += delegate { SetAllSelected(false); };
             header.Controls.Add(selectNone);
@@ -1967,7 +1969,7 @@ namespace WeChatEmojiLite
             var refresh = new FlatButton();
             refresh.Text = "刷新";
             refresh.Size = new Size(62, 32);
-            refresh.Location = new Point(header.Width - 98, 86);
+            refresh.Location = new Point(header.Width - 98, _search.Top + 2);
             refresh.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             refresh.Click += delegate { StartScan(); };
             header.Controls.Add(refresh);
