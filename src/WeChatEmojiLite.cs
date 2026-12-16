@@ -307,6 +307,11 @@ namespace WeChatEmojiLite
 
         public static ScanResult Scan(Action<string> progress)
         {
+            return Scan(progress, null);
+        }
+
+        public static ScanResult Scan(Action<string> progress, string manualDataPath)
+        {
             var pids = WeChatPids();
             if (pids.Count == 0)
                 throw new Exception("没有检测到正在运行的微信。\n请先打开并登录微信，再点“刷新”。");
@@ -332,38 +337,48 @@ namespace WeChatEmojiLite
                 throw new Exception("无法读取微信进程内存（可能被安全软件拦截，或微信权限更高）。\n请尝试以管理员身份运行本程序。");
 
             progress("正在定位微信账号目录…");
-            var candidates = BuildAccountCandidates(mem);
-            if (candidates.Count == 0)
-            {
-                string ver = wechatVer.Length > 0 ? "（微信版本 " + wechatVer + "）" : "";
-                throw new Exception("已检测到微信正在运行" + ver + "，但没有找到账号数据目录。\n请确认：\n1. 已经登录微信（不是停在扫码界面）；\n2. 并且至少打开过一次聊天窗口；\n3. 如果微信文件保存在自定义位置，请先打开聊天窗口让微信读取一次数据后重试；\n4. 本工具目前只支持微信 4.x。");
-            }
+            var candidates = BuildAccountCandidates(mem, manualDataPath, null);
 
-            // ---- 锁定当前登录账号 ----
-            // 微信进程内存里缓存的是当前登录账号的 seed。
-            // 逐个用候选账号的表情文件验证 seed，能通过验证的那个才是当前登录账号，
-            // 不再依赖目录修改时间或文件大小来猜。
             AccountCandidate active = null;
             byte[] emojiKey = null;
             string wxid = null;
-            foreach (var cand in candidates)
+            TryLockAccount(candidates, mem, out active, out emojiKey, out wxid);
+
+            bool hasReferenced = false;
+            bool hasManual = false;
+            foreach (var c in candidates)
             {
-                string emoRoot = Path.Combine(cand.Dir, "business", "emoticon");
-                var samples = CollectSamples(emoRoot);
-                if (samples.Count == 0) continue;
-                foreach (string variant in WxidVariants(cand.Name))
+                if (c.Referenced) hasReferenced = true;
+                if (c.Manual) hasManual = true;
+            }
+
+            bool manualGiven = !string.IsNullOrEmpty(manualDataPath);
+            if (active == null && manualGiven && !hasManual)
+                throw new Exception("你手动指定的数据目录下没有找到微信 4.x 的账号数据（wxid_*）。\n请点右上角「数据目录」重新选择 xwechat_files 或 wxid_ 账号文件夹。");
+
+            // 兜底：内存路径和默认目录都没定位到当前登录账号时，枚举本机固定盘/移动盘上的 xwechat_files
+            if (active == null && !hasReferenced && !hasManual)
+            {
+                progress("正在全盘查找微信数据目录（可能需要一会儿）…");
+                var foundRoots = SearchDrivesForXwechat(progress);
+                if (foundRoots.Count > 0)
                 {
-                    emojiKey = FindEmojiKeyFromSeeds(mem.Seeds, samples, variant);
-                    if (emojiKey != null) { active = cand; wxid = variant; break; }
+                    var more = BuildAccountCandidates(mem, null, foundRoots);
+                    candidates = MergeCandidates(candidates, more);
+                    TryLockAccount(candidates, mem, out active, out emojiKey, out wxid);
                 }
-                if (emojiKey != null) break;
+            }
+
+            if (candidates.Count == 0)
+            {
+                string ver = wechatVer.Length > 0 ? "（微信版本 " + wechatVer + "）" : "";
+                throw new Exception("已检测到微信正在运行" + ver + "，但没有找到账号数据目录。\n请确认：\n1. 已经登录微信（不是停在扫码界面）；\n2. 至少打开过一次聊天窗口；\n3. 可点击右上角「数据目录」手动选择 xwechat_files 或 wxid_ 账号目录；\n4. 本工具目前只支持微信 4.x。");
             }
 
             if (active == null)
             {
-                // seed 没验证成功：按候选排序回退（内存引用过的账号排最前，其次按最新修改时间）
+                // seed 没验证成功：按候选排序回退（手动选择 > 内存引用 > 全盘搜索 > 修改时间）
                 AccountCandidate fallback = candidates[0];
-
                 var fallbackSamples = CollectSamples(Path.Combine(fallback.Dir, "business", "emoticon"));
                 if (fallbackSamples.Count == 0)
                 {
@@ -377,7 +392,8 @@ namespace WeChatEmojiLite
                     "已找到账号 {0} 和表情文件，但未能提取表情密钥。\n{1}请确认：\n" +
                     "1. 微信已登录（不是停在扫码界面），并稍等几秒后重试；\n" +
                     "2. 如果微信是以管理员身份运行的，请右键以管理员身份运行本程序；\n" +
-                    "3. 若微信刚升级过版本，可能暂不兼容，请反馈版本号。",
+                    "3. 如果数据目录不在默认位置，可点右上角「数据目录」手动选择；\n" +
+                    "4. 若微信刚升级过版本，可能暂不兼容，请反馈版本号。",
                     fallback.Name, ver));
             }
 
@@ -488,12 +504,19 @@ namespace WeChatEmojiLite
             public string Dir = "";
             public string Name = "";
             public bool Referenced;
+            public bool Manual;
+            public bool DiskFound;
             public int RefCount;
             public DateTime Mtime = DateTime.MinValue;
         }
 
         static readonly Regex PathRegex = new Regex(
             @"([A-Za-z]:\\[^""<>|?*\x00-\x1F]{0,300}?\\xwechat_files)(?:\\(wxid_[A-Za-z0-9_]+))?",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        // 不依赖 xwechat_files 目录名：直接从 ...\wxid_xxx\db_storage 或 ...\wxid_xxx\business\emoticon 反推账号目录
+        static readonly Regex AccountPathRegex = new Regex(
+            @"([A-Za-z]:\\[^""<>|?*\x00-\x1F]{0,300}?\\wxid_[A-Za-z0-9_]+)\\(?:db_storage|business\\emoticon)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         static SeedMemory ScanPrimaryMemory(List<int> pids)
@@ -589,6 +612,10 @@ namespace WeChatEmojiLite
 
         static readonly byte[] AsciiNeedle = Encoding.ASCII.GetBytes("xwechat_files");
         static readonly byte[] WideNeedle = Encoding.Unicode.GetBytes("xwechat_files");
+        static readonly byte[] AsciiDbNeedle = Encoding.ASCII.GetBytes("db_storage");
+        static readonly byte[] WideDbNeedle = Encoding.Unicode.GetBytes("db_storage");
+        static readonly byte[] AsciiBizNeedle = Encoding.ASCII.GetBytes("business\\emoticon");
+        static readonly byte[] WideBizNeedle = Encoding.Unicode.GetBytes("business\\emoticon");
 
         static bool MatchAt(byte[] data, int pos, byte[] needle)
         {
@@ -615,48 +642,65 @@ namespace WeChatEmojiLite
             for (int i = 0; i < n; i++)
             {
                 byte b = data[i];
-                if (b != (byte)'x' && b != (byte)'X') continue;
-                if (MatchAt(data, i, AsciiNeedle))
+                if (b == (byte)'x' || b == (byte)'X')
                 {
-                    // 只取与 needle 连续的可打印路径片段，避免把相邻的两段内存拼成假路径
-                    int lo = i;
-                    while (lo > 0 && i - lo < 600 && IsPathByte(data[lo - 1])) lo--;
-                    int hi = i + AsciiNeedle.Length;
-                    while (hi < n && hi - i < 800 && IsPathByte(data[hi])) hi++;
-                    // 找到盘符起点，保证中文路径按 ANSI 正确解码
-                    int start = lo;
-                    for (int p = i - 3; p >= lo; p--)
-                    {
-                        byte c0 = data[p], c1 = data[p + 1], c2 = data[p + 2];
-                        if (((c0 >= (byte)'A' && c0 <= (byte)'Z') || (c0 >= (byte)'a' && c0 <= (byte)'z')) && c1 == (byte)':' && c2 == (byte)'\\')
-                        {
-                            start = p;
-                            break;
-                        }
-                    }
-                    string s = Encoding.Default.GetString(data, start, hi - start);
-                    if (s.IndexOf("xwechat_files", StringComparison.OrdinalIgnoreCase) >= 0) CheckPathString(s, info);
+                    if (MatchAt(data, i, AsciiNeedle)) ExtractSegmentAt(data, i, AsciiNeedle.Length, false, info);
+                    else if (MatchAt(data, i, WideNeedle)) ExtractSegmentAt(data, i, WideNeedle.Length, true, info);
                 }
-                else if (MatchAt(data, i, WideNeedle))
+                else if (b == (byte)'d' || b == (byte)'D')
                 {
-                    // UTF-16LE：needle 起点必须与 2 字节对齐
-                    int lo = i;
-                    while (lo >= 2 && i - lo < 1200)
-                    {
-                        char c = (char)(data[lo - 2] | (data[lo - 1] << 8));
-                        if (!IsPathChar(c)) break;
-                        lo -= 2;
-                    }
-                    int hi = i + WideNeedle.Length;
-                    while (hi + 1 < n && hi - i < 1600)
-                    {
-                        char c = (char)(data[hi] | (data[hi + 1] << 8));
-                        if (!IsPathChar(c)) break;
-                        hi += 2;
-                    }
-                    string s = Encoding.Unicode.GetString(data, lo, hi - lo);
-                    if (s.IndexOf("xwechat_files", StringComparison.OrdinalIgnoreCase) >= 0) CheckPathString(s, info);
+                    if (MatchAt(data, i, AsciiDbNeedle)) ExtractSegmentAt(data, i, AsciiDbNeedle.Length, false, info);
+                    else if (MatchAt(data, i, WideDbNeedle)) ExtractSegmentAt(data, i, WideDbNeedle.Length, true, info);
                 }
+                else if (b == (byte)'b' || b == (byte)'B')
+                {
+                    if (MatchAt(data, i, AsciiBizNeedle)) ExtractSegmentAt(data, i, AsciiBizNeedle.Length, false, info);
+                    else if (MatchAt(data, i, WideBizNeedle)) ExtractSegmentAt(data, i, WideBizNeedle.Length, true, info);
+                }
+            }
+        }
+
+        static void ExtractSegmentAt(byte[] data, int i, int needleLen, bool wide, SeedMemory info)
+        {
+            int n = data.Length;
+            if (!wide)
+            {
+                // 只取与 needle 连续的可打印路径片段，避免把相邻的两段内存拼成假路径
+                int lo = i;
+                while (lo > 0 && i - lo < 700 && IsPathByte(data[lo - 1])) lo--;
+                int hi = i + needleLen;
+                while (hi < n && hi - i < 900 && IsPathByte(data[hi])) hi++;
+                int start = lo;
+                for (int p = i - 3; p >= lo; p--)
+                {
+                    byte c0 = data[p], c1 = data[p + 1], c2 = data[p + 2];
+                    if (((c0 >= (byte)'A' && c0 <= (byte)'Z') || (c0 >= (byte)'a' && c0 <= (byte)'z')) && c1 == (byte)':' && c2 == (byte)'\\')
+                    {
+                        start = p;
+                        break;
+                    }
+                }
+                string s = Encoding.Default.GetString(data, start, hi - start);
+                CheckPathString(s, info);
+            }
+            else
+            {
+                int lo = i;
+                while (lo >= 2 && i - lo < 1400)
+                {
+                    char c = (char)(data[lo - 2] | (data[lo - 1] << 8));
+                    if (!IsPathChar(c)) break;
+                    lo -= 2;
+                }
+                int hi = i + needleLen;
+                while (hi + 1 < n && hi - i < 1800)
+                {
+                    char c = (char)(data[hi] | (data[hi + 1] << 8));
+                    if (!IsPathChar(c)) break;
+                    hi += 2;
+                }
+                string s = Encoding.Unicode.GetString(data, lo, hi - lo);
+                CheckPathString(s, info);
             }
         }
 
@@ -666,19 +710,48 @@ namespace WeChatEmojiLite
             {
                 foreach (Match m in PathRegex.Matches(s))
                 {
-                    string root = m.Groups[1].Value.Replace('/', '\\').TrimEnd('\\');
+                    string root = TrimDirPath(m.Groups[1].Value);
                     if (root.Length == 0) continue;
                     info.Roots.Add(root);
                     if (m.Groups[2].Success)
                     {
-                        string acc = root + "\\" + m.Groups[2].Value;
+                        string acc = TrimDirPath(root + "\\" + m.Groups[2].Value);
                         int n;
                         info.AccountRefs.TryGetValue(acc, out n);
                         info.AccountRefs[acc] = n + 1;
                     }
                 }
+                foreach (Match m in AccountPathRegex.Matches(s))
+                {
+                    string acc = TrimDirPath(m.Groups[1].Value);
+                    if (acc.Length == 0) continue;
+                    int n;
+                    info.AccountRefs.TryGetValue(acc, out n);
+                    info.AccountRefs[acc] = n + 1;
+                    try
+                    {
+                        string parent = TrimDirPath(Path.GetDirectoryName(acc));
+                        if (parent.Length > 0) info.Roots.Add(parent);
+                    }
+                    catch { }
+                }
             }
             catch { }
+        }
+
+        static string TrimDirPath(string p)
+        {
+            if (string.IsNullOrEmpty(p)) return "";
+            p = p.Replace('/', '\\');
+            if (p.Length > 3) p = p.TrimEnd('\\');
+            return p;
+        }
+
+        static string NormalizeDirPath(string p)
+        {
+            p = Path.GetFullPath(p.Trim());
+            if (p.Length > 3) p = p.TrimEnd('\\');
+            return p;
         }
 
         static bool LooksLikeAccountDir(string dir)
@@ -706,16 +779,92 @@ namespace WeChatEmojiLite
             return best;
         }
 
-        static List<AccountCandidate> BuildAccountCandidates(SeedMemory mem)
+        static void AddIfNew(List<string> list, string p)
+        {
+            if (!list.Contains(p)) list.Add(p);
+        }
+
+        static void AddAccountDirs(string dir, List<string> res)
+        {
+            try
+            {
+                foreach (string d in Directory.GetDirectories(dir, "wxid_*"))
+                {
+                    if (LooksLikeAccountDir(d)) AddIfNew(res, NormalizeDirPath(d));
+                }
+            }
+            catch { }
+        }
+
+        // 用户手动选择的路径：可以是 xwechat_files 目录、wxid_ 账号目录，或它们的上一级目录
+        public static List<string> ResolveManualAccounts(string path)
+        {
+            var res = new List<string>();
+            if (string.IsNullOrEmpty(path)) return res;
+            try
+            {
+                string p = NormalizeDirPath(path.Trim().Trim('"'));
+                if (!Directory.Exists(p)) return res;
+                string name = Path.GetFileName(p);
+                if (name.StartsWith("wxid_", StringComparison.OrdinalIgnoreCase) && LooksLikeAccountDir(p))
+                    AddIfNew(res, p);
+                AddAccountDirs(p, res);
+                try
+                {
+                    string xwf = Path.Combine(p, "xwechat_files");
+                    if (Directory.Exists(xwf)) AddAccountDirs(xwf, res);
+                }
+                catch { }
+            }
+            catch { }
+            return res;
+        }
+
+        static void AddAccountsUnderRoots(List<string> roots, bool manual, bool disk, Action<string, bool, int, bool, bool> add)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string root in roots)
+            {
+                string nr;
+                try { nr = NormalizeDirPath(root); }
+                catch { continue; }
+                if (!seen.Add(nr)) continue;
+                if (!Directory.Exists(nr)) continue;
+                try
+                {
+                    foreach (string dir in Directory.GetDirectories(nr, "wxid_*"))
+                        add(dir, false, 0, manual, disk);
+                }
+                catch { }
+            }
+        }
+
+        static void SortCandidates(List<AccountCandidate> list)
+        {
+            list.Sort(delegate(AccountCandidate a, AccountCandidate b)
+            {
+                // 用户手动指定的目录优先级最高，其次才是进程内存引用的当前账号
+                if (a.Manual != b.Manual) return a.Manual ? -1 : 1;
+                if (a.Referenced != b.Referenced) return a.Referenced ? -1 : 1;
+                if (a.DiskFound != b.DiskFound) return a.DiskFound ? -1 : 1;
+                int c = b.RefCount.CompareTo(a.RefCount);
+                if (c != 0) return c;
+                c = b.Mtime.CompareTo(a.Mtime);
+                if (c != 0) return c;
+                return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+            });
+        }
+
+        static List<AccountCandidate> BuildAccountCandidates(SeedMemory mem, string manualPath, List<string> extraRoots)
         {
             var map = new Dictionary<string, AccountCandidate>(StringComparer.OrdinalIgnoreCase);
 
-            Action<string, bool, int> add = delegate(string dir, bool referenced, int refCount)
+            Action<string, bool, int, bool, bool> add = delegate(string dir, bool referenced, int refCount, bool manual, bool disk)
             {
                 try
                 {
                     if (!LooksLikeAccountDir(dir)) return;
-                    string full = Path.GetFullPath(dir).TrimEnd('\\');
+                    string full = NormalizeDirPath(dir);
                     AccountCandidate c;
                     if (!map.TryGetValue(full, out c))
                     {
@@ -730,48 +879,212 @@ namespace WeChatEmojiLite
                         c.Referenced = true;
                         if (refCount > c.RefCount) c.RefCount = refCount;
                     }
+                    if (manual) c.Manual = true;
+                    if (disk) c.DiskFound = true;
                 }
                 catch { }
             };
 
-            // 1) 微信进程内存里出现过的账号目录（当前登录账号的路径一定在里面）
-            foreach (var kv in mem.AccountRefs) add(kv.Key, true, kv.Value);
+            // 1) 用户手动指定的数据目录
+            foreach (string dir in ResolveManualAccounts(manualPath)) add(dir, false, 0, true, false);
 
-            // 2) 默认目录 + 内存里出现过的 xwechat_files 根目录（支持自定义保存位置）
+            // 2) 微信进程内存里出现过的账号目录与根目录
+            foreach (var kv in mem.AccountRefs) add(kv.Key, true, kv.Value, false, false);
             var roots = new List<string>();
             foreach (var r in mem.Roots) roots.Add(r);
+            // 3) 默认目录
             string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
             roots.Add(Path.Combine(docs, "xwechat_files"));
-            var seenRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (string root in roots)
+            AddAccountsUnderRoots(roots, false, false, add);
+            // 4) 全盘搜索找到的 xwechat_files 目录
+            if (extraRoots != null) AddAccountsUnderRoots(extraRoots, false, true, add);
+
+            var list = new List<AccountCandidate>(map.Values);
+            SortCandidates(list);
+            return list;
+        }
+
+        static void TryLockAccount(List<AccountCandidate> candidates, SeedMemory mem, out AccountCandidate active, out byte[] emojiKey, out string wxid)
+        {
+            active = null;
+            emojiKey = null;
+            wxid = null;
+            foreach (var cand in candidates)
             {
-                string nr;
-                try { nr = Path.GetFullPath(root).TrimEnd('\\'); }
-                catch { continue; }
-                if (!seenRoots.Add(nr)) continue;
-                if (!Directory.Exists(nr)) continue;
+                string emoRoot = Path.Combine(cand.Dir, "business", "emoticon");
+                var samples = CollectSamples(emoRoot);
+                if (samples.Count == 0) continue;
+                foreach (string variant in WxidVariants(cand.Name))
+                {
+                    byte[] key = FindEmojiKeyFromSeeds(mem.Seeds, samples, variant);
+                    if (key != null)
+                    {
+                        active = cand;
+                        emojiKey = key;
+                        wxid = variant;
+                        return;
+                    }
+                }
+            }
+        }
+
+        static List<AccountCandidate> MergeCandidates(List<AccountCandidate> a, List<AccountCandidate> b)
+        {
+            var map = new Dictionary<string, AccountCandidate>(StringComparer.OrdinalIgnoreCase);
+            foreach (var c in a) map[c.Dir] = c;
+            foreach (var c in b)
+            {
+                AccountCandidate old;
+                if (map.TryGetValue(c.Dir, out old))
+                {
+                    if (c.Manual) old.Manual = true;
+                    if (c.DiskFound) old.DiskFound = true;
+                    if (c.Referenced)
+                    {
+                        old.Referenced = true;
+                        if (c.RefCount > old.RefCount) old.RefCount = c.RefCount;
+                    }
+                    if (c.Mtime > old.Mtime) old.Mtime = c.Mtime;
+                }
+                else map[c.Dir] = c;
+            }
+            var list = new List<AccountCandidate>(map.Values);
+            SortCandidates(list);
+            return list;
+        }
+
+        // ==================== 全盘兜底搜索 ====================
+
+        static readonly string[] SkipDirNames = new string[]
+        {
+            "Windows", "Program Files", "Program Files (x86)", "ProgramData",
+            "$Recycle.Bin", "System Volume Information", "Recovery", "PerfLogs",
+            "MSOCache", "Config.Msi", "AppData", "node_modules", ".git", ".svn",
+            "Windows.old", "OneDriveTemp", "$WinREAgent", "$SysReset"
+        };
+
+        static bool IsSkipDirName(string name)
+        {
+            foreach (string s in SkipDirNames)
+                if (string.Equals(name, s, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        static bool HasWxidAccountDir(string dir)
+        {
+            try
+            {
+                foreach (string d in Directory.GetDirectories(dir, "wxid_*"))
+                    if (LooksLikeAccountDir(d)) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        static void ScanXwechatTree(string startDir, int maxDepth, int budgetMs, int maxDirs, List<string> roots,
+            HashSet<string> seen, Action<string> progress, ref int count, Stopwatch progressSw)
+        {
+            // 广度优先：先找浅层常见位置；带时间/目录数预算，避免全盘扫描卡太久
+            var queue = new Queue<KeyValuePair<string, int>>();
+            queue.Enqueue(new KeyValuePair<string, int>(startDir, 0));
+            int startCount = count;
+            var sw = Stopwatch.StartNew();
+            while (queue.Count > 0)
+            {
+                if (budgetMs > 0 && sw.ElapsedMilliseconds > budgetMs) break;
+                if (maxDirs > 0 && count - startCount >= maxDirs) break;
+                KeyValuePair<string, int> cur = queue.Dequeue();
+                string dir = cur.Key;
+                int depth = cur.Value;
+                count++;
                 try
                 {
-                    foreach (string dir in Directory.GetDirectories(nr, "wxid_*"))
+                    string name = "";
+                    try { name = Path.GetFileName(dir.TrimEnd('\\')); } catch { }
+                    if (name.Equals("xwechat_files", StringComparison.OrdinalIgnoreCase))
                     {
-                        string full = Path.GetFullPath(dir).TrimEnd('\\');
-                        add(dir, mem.AccountRefs.ContainsKey(full), 0);
+                        if (HasWxidAccountDir(dir))
+                        {
+                            string nd = NormalizeDirPath(dir);
+                            if (seen.Add(nd)) roots.Add(nd);
+                        }
+                        continue; // 找到后不再深入
+                    }
+                    if (depth > 0)
+                    {
+                        if (IsSkipDirName(name)) continue;
+                        try
+                        {
+                            FileAttributes attr = File.GetAttributes(dir);
+                            if ((attr & FileAttributes.ReparsePoint) != 0) continue;
+                        }
+                        catch { continue; }
+                    }
+                    if (depth >= maxDepth) continue;
+                    string[] subs;
+                    try { subs = Directory.GetDirectories(dir); }
+                    catch { continue; }
+                    foreach (string sub in subs)
+                    {
+                        string nm = "";
+                        try { nm = Path.GetFileName(sub); } catch { }
+                        if (IsSkipDirName(nm)) continue;
+                        queue.Enqueue(new KeyValuePair<string, int>(sub, depth + 1));
                     }
                 }
                 catch { }
+                if (progress != null && (count & 0x3FF) == 0 && progressSw.ElapsedMilliseconds > 900)
+                {
+                    progress("正在全盘查找微信数据目录… 已检查 " + count + " 个文件夹");
+                    progressSw.Restart();
+                }
             }
+        }
 
-            var list = new List<AccountCandidate>(map.Values);
-            list.Sort(delegate(AccountCandidate a, AccountCandidate b)
+        static List<string> SearchDrivesForXwechat(Action<string> progress)
+        {
+            var roots = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            DriveInfo[] drives;
+            try { drives = DriveInfo.GetDrives(); }
+            catch { return roots; }
+            int count = 0;
+            var sw = Stopwatch.StartNew();
+            string sysRoot = "";
+            try { sysRoot = Path.GetPathRoot(Environment.SystemDirectory); } catch { }
+            foreach (DriveInfo d in drives)
             {
-                if (a.Referenced != b.Referenced) return a.Referenced ? -1 : 1;
-                int c = b.RefCount.CompareTo(a.RefCount);
-                if (c != 0) return c;
-                c = b.Mtime.CompareTo(a.Mtime);
-                if (c != 0) return c;
-                return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
-            });
-            return list;
+                bool ready = false;
+                DriveType dt = DriveType.Unknown;
+                string rootPath = "";
+                try
+                {
+                    ready = d.IsReady;
+                    dt = d.DriveType;
+                    rootPath = d.RootDirectory.FullName;
+                }
+                catch { }
+                if (!ready) continue;
+                if (dt != DriveType.Fixed && dt != DriveType.Removable) continue;
+                bool isSystem = string.Equals(TrimDirPath(rootPath), TrimDirPath(sysRoot), StringComparison.OrdinalIgnoreCase);
+                // 系统盘只做浅层扫描（默认文档目录已经单独覆盖），数据盘/移动盘深一点；都带时间预算
+                int maxDepth = isSystem ? 4 : (dt == DriveType.Removable ? 6 : 9);
+                int budgetMs = isSystem ? 7000 : (dt == DriveType.Removable ? 12000 : 20000);
+                int maxDirs = isSystem ? 60000 : 250000;
+                if (progress != null) progress("正在全盘查找微信数据目录… " + rootPath);
+                ScanXwechatTree(rootPath, maxDepth, budgetMs, maxDirs, roots, seen, progress, ref count, sw);
+            }
+            return roots;
+        }
+
+        static List<string> FindXwechatRoots(string startDir, int maxDepth)
+        {
+            var roots = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int count = 0;
+            var sw = Stopwatch.StartNew();
+            ScanXwechatTree(startDir, maxDepth, 0, 0, roots, seen, null, ref count, sw);
+            return roots;
         }
 
         static List<byte[]> CollectSamples(string emoRoot)
@@ -2234,6 +2547,7 @@ namespace WeChatEmojiLite
         List<PackCard> _cards = new List<PackCard>();
         Label _emptyLabel;
         ScanResult _result;
+        string _manualDataPath = "";
         string _outputDir;
         bool _scanning;
         bool _exporting;
@@ -2264,6 +2578,7 @@ namespace WeChatEmojiLite
             Font = new Font("Microsoft YaHei UI", 9f);
             DoubleBuffered = true;
             _outputDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "微信表情导出");
+            LoadSettings();
             TrySetIcon();
 
             var header = new Panel();
@@ -2325,6 +2640,14 @@ namespace WeChatEmojiLite
             refresh.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             refresh.Click += delegate { StartScan(); };
             header.Controls.Add(refresh);
+
+            var pickDir = new FlatButton();
+            pickDir.Text = "数据目录";
+            pickDir.Size = new Size(74, 32);
+            pickDir.Location = new Point(header.Width - 330, 86);
+            pickDir.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            pickDir.Click += delegate { ChooseDataDirectory(); };
+            header.Controls.Add(pickDir);
 
             _flow = new BufferedFlowPanel();
             _flow.Dock = DockStyle.Fill;
@@ -2449,6 +2772,67 @@ namespace WeChatEmojiLite
             catch { }
         }
 
+        static string SettingsDir
+        {
+            get
+            {
+                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "wechat-emoji-lite");
+            }
+        }
+
+        void LoadSettings()
+        {
+            try
+            {
+                string f = Path.Combine(SettingsDir, "datadir.txt");
+                if (!File.Exists(f)) return;
+                string p = File.ReadAllText(f).Trim();
+                if (p.Length > 0 && Directory.Exists(p)) _manualDataPath = p;
+            }
+            catch { }
+        }
+
+        void SaveManualPath(string p)
+        {
+            try
+            {
+                Directory.CreateDirectory(SettingsDir);
+                File.WriteAllText(Path.Combine(SettingsDir, "datadir.txt"), p, new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        void ChooseDataDirectory()
+        {
+            if (_scanning || _exporting) return;
+            using (var dlg = new FolderBrowserDialog())
+            {
+                dlg.Description = "选择微信 4.x 数据目录（xwechat_files 文件夹，或里面的 wxid_... 账号文件夹）";
+                dlg.ShowNewFolderButton = false;
+                string start = _manualDataPath;
+                if (string.IsNullOrEmpty(start) || !Directory.Exists(start))
+                {
+                    string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                    string xwf = Path.Combine(docs, "xwechat_files");
+                    start = Directory.Exists(xwf) ? xwf : docs;
+                }
+                try { dlg.SelectedPath = start; }
+                catch { }
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                var accs = Scanner.ResolveManualAccounts(dlg.SelectedPath);
+                if (accs.Count == 0)
+                {
+                    MessageBox.Show(this,
+                        "这个目录下没有找到微信 4.x 的账号数据。\n请选择 xwechat_files 文件夹，或里面的 wxid_... 账号文件夹。",
+                        "微信表情导出", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+                _manualDataPath = dlg.SelectedPath;
+                SaveManualPath(_manualDataPath);
+                StartScan();
+            }
+        }
+
         void ChooseFolder()
         {
             using (var dlg = new FolderBrowserDialog())
@@ -2487,7 +2871,7 @@ namespace WeChatEmojiLite
             {
                 try
                 {
-                    var result = Scanner.Scan(delegate(string msg) { Post(delegate { _status.Text = msg; }); });
+                    var result = Scanner.Scan(delegate(string msg) { Post(delegate { _status.Text = msg; }); }, _manualDataPath);
                     Post(delegate { OnScanned(result); });
                 }
                 catch (Exception ex)

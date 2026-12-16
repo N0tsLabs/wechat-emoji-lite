@@ -1,11 +1,11 @@
 # 微信表情导出 · 轻量版
 
 > 从本机微信里读取商店表情合集和“我的表情”，按名字分类、一键导出。
-> **整个软件只有一个约 60 KB 的 exe，不联网、不安装运行库、不需要 Python / Node / 数据库。**
+> **整个软件只有一个约 70 KB 的 exe，不联网、不安装运行库、不需要 Python / Node / 数据库。**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?logo=windows)](https://github.com/N0tsLabs/wechat-emoji-lite)
-[![Size](https://img.shields.io/badge/size-60%20KB-brightgreen)](https://github.com/N0tsLabs/wechat-emoji-lite/releases/latest)
+[![Size](https://img.shields.io/badge/size-70%20KB-brightgreen)](https://github.com/N0tsLabs/wechat-emoji-lite/releases/latest)
 [![.NET](https://img.shields.io/badge/.NET%20Framework-4.8-512BD4)](https://dotnet.microsoft.com/)
 
 <img src="docs/screenshot-main.png" width="720" alt="主界面">
@@ -27,6 +27,7 @@
 - 商店里的 GIF 原样导出，保留透明和动画。
 - “我的表情”里的 wxgf 会自动用 ffmpeg 转成 GIF / PNG（可选，见下文）。
 - 全程本地处理，**不联网、不上传**。
+- **找不到数据目录时有三重兜底**：内存路径 → 默认文档目录 → 全盘兜底搜索；也可以点右上角「数据目录」手动指定（会记住）。
 
 <img src="docs/screenshot-pack.png" width="720" alt="展开选择">
 
@@ -89,25 +90,30 @@ build.bat
 
 1. 检测 `Weixin.exe` 进程（微信 3.x 不支持，会给出明确提示）。
 2. 读取微信进程内存，收集：
-   - 当前登录账号的数据路径（支持 `xwechat_files` 在自定义位置）；
+   - 当前登录账号的数据路径（支持 `xwechat_files` 在自定义位置，也支持不叫 `xwechat_files` 的目录名：按 `wxid_xxx\db_storage`、`wxid_xxx\business\emoticon` 这类路径特征反推）；
    - 账号级 `seed`。
    同时结合默认目录 `%USERPROFILE%\Documents\xwechat_files` 枚举所有候选账号。
 3. **锁定当前登录账号**：用每个候选账号的表情文件去验证内存里的 `seed`。
    能通过验证的才是当前登录账号；不再依赖目录修改时间或文件大小去猜，也不会被同机其它账号干扰。
-4. 派生表情文件密钥：`key = md5(seed + wxid + "EMOTICON")`。
-5. 从 `Weixin.exe` 内存中扫描 WCDB `Config.Cipher` 对象，还原并校验 `emoticon.db` 的 SQLCipher 密钥。
-6. 用 Windows 自带的 `winsqlite3.dll` 读取：
+4. **找不到时的兜底**：
+   - 内存路径和默认目录都没有定位到当前账号时，自动枚举本机所有固定盘/移动盘查找 `xwechat_files`（系统盘只扫浅层，其他盘更深，带时间预算，一般 10～25 秒）；
+   - 仍然找不到，可点右上角 **「数据目录」** 手动选择 `xwechat_files` 文件夹、`wxid_...` 账号文件夹或它们的上级目录，选择结果会保存到 `%APPDATA%\wechat-emoji-lite\datadir.txt`，下次自动使用。
+5. 派生表情文件密钥：`key = md5(seed + wxid + "EMOTICON")`。
+6. 从 `Weixin.exe` 内存中扫描 WCDB `Config.Cipher` 对象，还原并校验 `emoticon.db` 的 SQLCipher 密钥。
+7. 用 Windows 自带的 `winsqlite3.dll` 读取：
    - `kStoreEmoticonPackageTable`（合集名）
    - `kStoreEmoticonFilesTable`（合集内表情与顺序）
    - `kStoreEmoticonCaptionsTable`（每个表情的名字）
    - `kFavEmoticonOrderTable` / `kNonStoreEmoticonTable`（我的表情）
-7. 解密 `PersistStore` 容器，按图片结构切分，用 md5 与数据库记录匹配，按名字导出。
-8. 可选：用 ffmpeg 将 `wxgf`（微信 HEVC 动图）转换为 GIF / PNG。
+8. 解密 `PersistStore` 容器，按图片结构切分，用 md5 与数据库记录匹配，按名字导出。
+9. 可选：用 ffmpeg 将 `wxgf`（微信 HEVC 动图）转换为 GIF / PNG。
 
 ## ⚠️ 说明与限制
 
-- 只读取**当前登录账号**；切换账号后点“刷新”即可。同机其它账号不会被误选。
+- 只读取**当前登录账号**；切换账号后点“刷新”即可。同机其它账号不会被误选。需要导出其它账号时，可退出当前微信、登录目标账号后再刷新（或点「数据目录」手动指向对应账号目录）。
 - 只显示**本机已经缓存**的表情包。某个合集没下载过，先在微信里打开一次，再刷新。
+- **自定义数据目录**：登录状态下微信会打开数据文件，完整路径会出现在进程内存里，一般都能自动找到；找不到时还有全盘兜底搜索和「数据目录」手动选择。
+- 全盘兜底搜索是**有预算的**（系统盘浅层 + 其他盘更深，约 10～25 秒）；数据放在系统盘很深的自定义目录时可能搜不到，此时用「数据目录」手动选择即可。
 - 新登录、还没用过表情的账号：会显示“已检测到账号，但还没有可导出的表情缓存”，而不是误报“检测不到”。
 - “我的表情”里可能包含你曾经保存过的零散商店表情；程序会自动跳过已归入合集的重复项。
 - 仅支持微信 4.x（`Weixin.exe`）。微信 3.x（`WeChat.exe`）会明确提示不支持。
@@ -135,8 +141,9 @@ Windows 10/11 默认自带 .NET Framework 4.8。极少数精简系统需要手�
 **提示“已检测到微信正在运行，但没有找到账号数据目录” / 检测不到登录**
 - 确认已经完成登录，不是停在扫码/登录界面。
 - 登录后至少打开一次聊天窗口，再点“刷新”。
-- 本工具会从微信进程内存中读取当前账号的 `xwechat_files` 路径，所以微信文件放在 D 盘等自定义位置也可以。
-- 首次登录、还没打开过任何聊天时，可能暂时读不到路径，稍等几秒重新“刷新”。
+- 程序会依次尝试：微信进程内存中的账号路径 → 默认 `文档\xwechat_files` → 全盘兜底搜索（固定盘/移动盘）。
+- 仍然找不到时，点右上角 **「数据目录」**，手动选择 `xwechat_files` 文件夹或里面的 `wxid_...` 账号文件夹；选好后会自动记住并重新读取。
+- 首次登录、还没打开过任何聊天时，可能暂时读不到路径，稍等几秒重新“刷新”或手动选择目录。
 
 **提示“已检测到微信账号，但本机还没有可导出的表情缓存”**
 说明登录检测成功，只是还没有本地表情。在微信里打开一次表情面板或用一下表情，再点“刷新”。
@@ -157,6 +164,13 @@ Windows 10/11 默认自带 .NET Framework 4.8。极少数精简系统需要手�
 合集和“我的表情”是两个独立分类；如果你在两边都选，会出现同一张图。再导出会直接覆盖同名文件。
 
 ## 📝 更新日志
+
+### v1.0.2
+- **全盘兜底搜索**：内存路径和默认目录都找不到当前账号时，自动枚举本机固定盘/移动盘查找 `xwechat_files`（系统盘浅层、其它盘更深，带时间预算，约 10～25 秒）。
+- **「数据目录」按钮**：右上角新增手动选择入口，可选择 `xwechat_files`、`wxid_...` 账号目录或上级目录；选择结果保存到 `%APPDATA%\wechat-emoji-lite\datadir.txt`，下次自动使用。
+- **不再依赖 `xwechat_files` 目录名**：从进程内存里的 `wxid_...\db_storage`、`wxid_...\business\emoticon` 路径特征反推账号目录，自定义目录改名也能识别。
+- 手动选择的目录优先级最高；手动目录无效时会回退到自动检测。
+- 程序体积约 70 KB。
 
 ### v1.0.1
 - **重写账号识别与登录检测**：不再按目录修改时间猜账号，而是从微信进程内存获取当前登录账号路径，并用 `seed` 验证候选账号。
