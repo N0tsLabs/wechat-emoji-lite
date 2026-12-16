@@ -12,6 +12,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -85,6 +86,7 @@ namespace WeChatEmojiLite
         public string Account = "";
         public List<EmojiPack> Packs = new List<EmojiPack>();
         public int MineCount;
+        public string Notice = "";
     }
 
     // ==================== Win32 ====================
@@ -305,50 +307,109 @@ namespace WeChatEmojiLite
 
         public static ScanResult Scan(Action<string> progress)
         {
-            progress("正在定位微信账号…");
-            string account = FindAccount();
-            if (account == null)
-                throw new Exception("没有找到微信 4.x 的表情目录。\n请确认本机已登录微信（xwechat_files\\wxid_*\\business\\emoticon）。");
-
-            string emoRoot = Path.Combine(account, "business", "emoticon");
-            string wxidDir = new DirectoryInfo(account).Name;
-            List<int> pids = WeChatPids();
+            var pids = WeChatPids();
             if (pids.Count == 0)
-                throw new Exception("微信没有运行。\n请先打开并登录微信，再点“刷新”。");
+                throw new Exception("没有检测到正在运行的微信。\n请先打开并登录微信，再点“刷新”。");
 
-            progress("正在读取微信进程内存…");
-            string wxid = null;
-            byte[] emojiKey = null;
-            foreach (string variant in WxidVariants(wxidDir))
+            bool hasWeixin = false;
+            try
             {
-                emojiKey = FindEmojiKey(pids, emoRoot, variant);
-                if (emojiKey != null)
-                {
-                    wxid = variant;
-                    break;
-                }
+                var ps = Process.GetProcessesByName("Weixin");
+                hasWeixin = ps.Length > 0;
+                foreach (var p in ps) p.Dispose();
             }
-            if (emojiKey == null)
-                throw new Exception("未能提取表情密钥。\n请确认微信已登录，并且不是刚启动（稍等几秒再刷新）。\n如果微信是以管理员身份运行的，请右键以管理员身份运行本程序。");
+            catch { }
+            if (!hasWeixin)
+                throw new Exception("检测到旧版微信 3.x（WeChat.exe），本工具目前只支持微信 4.x（Weixin.exe）。\n请升级微信后重试。");
 
-            progress("正在解密表情数据库…");
+            string wechatVer = WeChatVersion(pids);
+
+            progress("正在读取微信进程中的账号信息…");
+            SeedMemory mem = ScanPrimaryMemory(pids);
+            if (!mem.AnyAccess)
+                throw new Exception("无法读取微信进程内存（权限不足）。\n如果微信是以管理员身份运行的，请右键以管理员身份运行本程序；\n或者用普通权限重新启动微信后重试。");
+            if (!mem.ReadAny)
+                throw new Exception("无法读取微信进程内存（可能被安全软件拦截，或微信权限更高）。\n请尝试以管理员身份运行本程序。");
+
+            progress("正在定位微信账号目录…");
+            var candidates = BuildAccountCandidates(mem);
+            if (candidates.Count == 0)
+            {
+                string ver = wechatVer.Length > 0 ? "（微信版本 " + wechatVer + "）" : "";
+                throw new Exception("已检测到微信正在运行" + ver + "，但没有找到账号数据目录。\n请确认：\n1. 已经登录微信（不是停在扫码界面）；\n2. 并且至少打开过一次聊天窗口；\n3. 如果微信文件保存在自定义位置，请先打开聊天窗口让微信读取一次数据后重试；\n4. 本工具目前只支持微信 4.x。");
+            }
+
+            // ---- 锁定当前登录账号 ----
+            // 微信进程内存里缓存的是当前登录账号的 seed。
+            // 逐个用候选账号的表情文件验证 seed，能通过验证的那个才是当前登录账号，
+            // 不再依赖目录修改时间或文件大小来猜。
+            AccountCandidate active = null;
+            byte[] emojiKey = null;
+            string wxid = null;
+            foreach (var cand in candidates)
+            {
+                string emoRoot = Path.Combine(cand.Dir, "business", "emoticon");
+                var samples = CollectSamples(emoRoot);
+                if (samples.Count == 0) continue;
+                foreach (string variant in WxidVariants(cand.Name))
+                {
+                    emojiKey = FindEmojiKeyFromSeeds(mem.Seeds, samples, variant);
+                    if (emojiKey != null) { active = cand; wxid = variant; break; }
+                }
+                if (emojiKey != null) break;
+            }
+
+            if (active == null)
+            {
+                // seed 没验证成功：按候选排序回退（内存引用过的账号排最前，其次按最新修改时间）
+                AccountCandidate fallback = candidates[0];
+
+                var fallbackSamples = CollectSamples(Path.Combine(fallback.Dir, "business", "emoticon"));
+                if (fallbackSamples.Count == 0)
+                {
+                    var empty = new ScanResult();
+                    empty.Account = fallback.Name;
+                    empty.Notice = string.Format("已检测到微信账号 {0}，但本机还没有可导出的表情缓存。\n请先在微信里打开表情面板或使用一次表情，然后点“刷新”。", fallback.Name);
+                    return empty;
+                }
+                string ver = wechatVer.Length > 0 ? "微信版本 " + wechatVer + "，" : "";
+                throw new Exception(string.Format(
+                    "已找到账号 {0} 和表情文件，但未能提取表情密钥。\n{1}请确认：\n" +
+                    "1. 微信已登录（不是停在扫码界面），并稍等几秒后重试；\n" +
+                    "2. 如果微信是以管理员身份运行的，请右键以管理员身份运行本程序；\n" +
+                    "3. 若微信刚升级过版本，可能暂不兼容，请反馈版本号。",
+                    fallback.Name, ver));
+            }
+
+            string account = active.Dir;
+            string emoRootFinal = Path.Combine(account, "business", "emoticon");
+            string wxidDir = active.Name;
             string dbFile = Path.Combine(account, "db_storage", "emoticon", "emoticon.db");
+            progress("正在解密表情数据库…");
             if (!File.Exists(dbFile))
-                throw new Exception("找不到 emoticon.db，可能当前账号没有表情数据。");
+                throw new Exception(string.Format("已检测到微信账号 {0}，但找不到表情数据库 emoticon.db。\n请先在微信里打开一次表情面板，再点“刷新”。", wxidDir));
 
             string tmpDir = Path.Combine(Path.GetTempPath(), "wxemoji_lite_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tmpDir);
             string tmpDb = Path.Combine(tmpDir, "emoticon.db");
             try
             {
-                DecryptDatabase(dbFile, tmpDb, pids);
+                try
+                {
+                    DecryptDatabase(dbFile, tmpDb, pids);
+                }
+                catch (Exception ex)
+                {
+                    string ver = wechatVer.Length > 0 ? "微信版本 " + wechatVer + "，" : "";
+                    throw new Exception(string.Format("已定位账号 {0}，但解密表情数据库失败。\n{1}{2}", wxidDir, ver, ex.Message));
+                }
 
                 progress("正在整理表情包…");
-                var store = ReadStore(emoRoot, emojiKey, tmpDb);
-                var mine = ReadMine(emoRoot, emojiKey, tmpDb, store.StoreMd5s);
+                var store = ReadStore(emoRootFinal, emojiKey, tmpDb);
+                var mine = ReadMine(emoRootFinal, emojiKey, tmpDb, store.StoreMd5s);
 
                 progress("正在读取缩略图…");
-                var thumbs = LoadThumbs(emoRoot, emojiKey);
+                var thumbs = LoadThumbs(emoRootFinal, emojiKey);
                 foreach (var pack in store.Packs) AssignThumbs(pack, thumbs);
                 AssignThumbs(mine, thumbs);
 
@@ -372,52 +433,24 @@ namespace WeChatEmojiLite
             }
         }
 
-        static string FindAccount()
+        // ==================== 进程 / 内存检测 ====================
+
+        static string WeChatVersion(List<int> pids)
         {
-            string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-            string[] roots = { Path.Combine(docs, "xwechat_files"), Path.Combine(docs, "WeChat Files") };
-            string best = null;
-            DateTime bestTime = DateTime.MinValue;
-            long bestSize = -1;
-            foreach (string root in roots)
+            foreach (int pid in pids)
             {
-                if (!Directory.Exists(root)) continue;
-                foreach (string dir in Directory.GetDirectories(root, "wxid_*"))
+                try
                 {
-                    string ps = Path.Combine(dir, "business", "emoticon", "PersistStore");
-                    string pd = Path.Combine(dir, "business", "emoticon", "Persist");
-                    if (!Directory.Exists(ps) && !Directory.Exists(pd)) continue;
-                    // 当前登录账号的 db_storage 最新；其次按文件量
-                    DateTime t = DateTime.MinValue;
-                    try
+                    using (var p = Process.GetProcessById(pid))
                     {
-                        string db = Path.Combine(dir, "db_storage");
-                        if (Directory.Exists(db))
-                            foreach (string f in Directory.GetFiles(db, "*", SearchOption.AllDirectories))
-                            {
-                                DateTime m = File.GetLastWriteTime(f);
-                                if (m > t) t = m;
-                            }
-                    }
-                    catch { }
-                    long size = DirSize(ps);
-                    if (t > bestTime || (t == bestTime && size > bestSize))
-                    {
-                        bestTime = t;
-                        bestSize = size;
-                        best = dir;
+                        string path = p.MainModule.FileName;
+                        var vi = FileVersionInfo.GetVersionInfo(path);
+                        if (!string.IsNullOrEmpty(vi.FileVersion)) return vi.FileVersion;
                     }
                 }
+                catch { }
             }
-            return best;
-        }
-
-        static long DirSize(string dir)
-        {
-            long n = 0;
-            try { foreach (string f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories)) n += new FileInfo(f).Length; }
-            catch { }
-            return n;
+            return "";
         }
 
         static List<int> WeChatPids()
@@ -441,39 +474,38 @@ namespace WeChatEmojiLite
             return pids;
         }
 
-        static string[] WxidVariants(string dir)
+        class SeedMemory
         {
-            var list = new List<string>();
-            string stripped = System.Text.RegularExpressions.Regex.IsMatch(dir, "_[0-9a-fA-F]{4}$")
-                ? System.Text.RegularExpressions.Regex.Replace(dir, "_[0-9a-fA-F]{4}$", "")
-                : dir;
-            // 密钥使用的 wxid 通常是去掉末尾 _xxxx 的形式，优先尝试
-            list.Add(stripped);
-            if (stripped != dir) list.Add(dir);
-            return list.ToArray();
+            public HashSet<string> Seeds = new HashSet<string>();
+            public Dictionary<string, int> AccountRefs = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            public HashSet<string> Roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            public bool AnyAccess;
+            public bool ReadAny;
         }
 
-        static byte[] FindEmojiKey(List<int> pids, string emoRoot, string wxid)
+        class AccountCandidate
         {
-            var samples = new List<byte[]>();
-            var paths = new List<string>();
-            paths.AddRange(Directory.GetFiles(Path.Combine(emoRoot, "PersistStore"), "*", SearchOption.AllDirectories));
-            string persistDir = Path.Combine(emoRoot, "Persist");
-            if (paths.Count < 2 && Directory.Exists(persistDir))
-                paths.AddRange(Directory.GetFiles(persistDir, "*", SearchOption.AllDirectories));
-            paths.Sort(delegate(string a, string b) { return new FileInfo(a).Length.CompareTo(new FileInfo(b).Length); });
-            for (int i = 0; i < paths.Count && i < 2; i++)
-            {
-                try { samples.Add(File.ReadAllBytes(paths[i])); }
-                catch { }
-            }
-            if (samples.Count == 0) return null;
+            public string Dir = "";
+            public string Name = "";
+            public bool Referenced;
+            public int RefCount;
+            public DateTime Mtime = DateTime.MinValue;
+        }
 
-            var seen = new HashSet<string>();
+        static readonly Regex PathRegex = new Regex(
+            @"([A-Za-z]:\\[^""<>|?*\x00-\x1F]{0,300}?\\xwechat_files)(?:\\(wxid_[A-Za-z0-9_]+))?",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        static SeedMemory ScanPrimaryMemory(List<int> pids)
+        {
+            var info = new SeedMemory();
+            bool pathDone = false;
             foreach (int pid in pids)
             {
                 IntPtr h = Native.OpenProcess(0x0410, false, pid);
                 if (h == IntPtr.Zero) continue;
+                info.AnyAccess = true;
+                bool readAny = false;
                 try
                 {
                     foreach (ulong[] reg in Native.Regions(h))
@@ -486,31 +518,21 @@ namespace WeChatEmojiLite
                             byte[] chunk = Native.Read(h, reg[0] + off, cur);
                             if (chunk != null)
                             {
-                                byte[] data = tail == null ? chunk : Concat(tail, chunk);
-                                int i = 0;
-                                while (i < data.Length)
+                                readAny = true;
+                                info.ReadAny = true;
+                                byte[] data;
+                                if (tail == null) data = chunk;
+                                else
                                 {
-                                    if (data[i] >= (byte)'0' && data[i] <= (byte)'9')
-                                    {
-                                        int start = i;
-                                        while (i < data.Length && data[i] >= (byte)'0' && data[i] <= (byte)'9') i++;
-                                        int len = i - start;
-                                        if (len >= 6 && len <= 12)
-                                        {
-                                            string seed = Encoding.ASCII.GetString(data, start, len);
-                                            if (seen.Add(seed))
-                                            {
-                                                byte[] key = DeriveEmojiKey(seed, wxid);
-                                                int hits = 0;
-                                                foreach (byte[] s in samples) if (FirstBlockOk(s, key)) hits++;
-                                                if (hits >= Math.Min(2, samples.Count)) return key;
-                                            }
-                                        }
-                                    }
-                                    else i++;
+                                    data = new byte[tail.Length + chunk.Length];
+                                    Buffer.BlockCopy(tail, 0, data, 0, tail.Length);
+                                    Buffer.BlockCopy(chunk, 0, data, tail.Length, chunk.Length);
                                 }
-                                int keep = Math.Min(64, data.Length);
-                                tail = Slice(data, data.Length - keep, keep);
+                                ExtractSeeds(data, info.Seeds);
+                                if (!pathDone) ExtractPaths(data, info);
+                                int keep = Math.Min(2048, data.Length);
+                                tail = new byte[keep];
+                                Buffer.BlockCopy(data, data.Length - keep, tail, 0, keep);
                             }
                             else tail = null;
                             off += (ulong)cur;
@@ -518,8 +540,309 @@ namespace WeChatEmojiLite
                     }
                 }
                 finally { Native.CloseHandle(h); }
+
+                if (readAny && info.AccountRefs.Count > 0) pathDone = true;
+                if (info.Seeds.Count > 0 && info.AccountRefs.Count > 0) break;
+            }
+            return info;
+        }
+
+        static void ExtractSeeds(byte[] data, HashSet<string> seeds)
+        {
+            int n = data.Length;
+            int i = 0;
+            while (i < n)
+            {
+                byte b = data[i];
+                if (b >= (byte)'0' && b <= (byte)'9')
+                {
+                    if (i + 1 < n && data[i + 1] == 0)
+                    {
+                        // UTF-16LE 数字串
+                        int start = i;
+                        while (i + 1 < n && data[i] >= (byte)'0' && data[i] <= (byte)'9' && data[i + 1] == 0) i += 2;
+                        int len = (i - start) / 2;
+                        if (len >= 9 && len <= 10)
+                        {
+                            string t = Encoding.Unicode.GetString(data, start, i - start);
+                            long v;
+                            if (long.TryParse(t, out v) && v >= 100000000L && v <= 4000000000L) seeds.Add(t);
+                        }
+                    }
+                    else
+                    {
+                        // ASCII 数字串（只接受完整数字串，避免把长数字里的片段当候选）
+                        int start = i;
+                        while (i < n && data[i] >= (byte)'0' && data[i] <= (byte)'9') i++;
+                        int len = i - start;
+                        if (len >= 9 && len <= 10)
+                        {
+                            string t = Encoding.ASCII.GetString(data, start, len);
+                            long v;
+                            if (long.TryParse(t, out v) && v >= 100000000L && v <= 4000000000L) seeds.Add(t);
+                        }
+                    }
+                }
+                else i++;
+            }
+        }
+
+        static readonly byte[] AsciiNeedle = Encoding.ASCII.GetBytes("xwechat_files");
+        static readonly byte[] WideNeedle = Encoding.Unicode.GetBytes("xwechat_files");
+
+        static bool MatchAt(byte[] data, int pos, byte[] needle)
+        {
+            if (pos < 0 || pos + needle.Length > data.Length) return false;
+            for (int k = 0; k < needle.Length; k++) if (data[pos + k] != needle[k]) return false;
+            return true;
+        }
+
+        static bool IsPathByte(byte b)
+        {
+            if (b < 0x20 || b == 0x7F) return false;
+            return b != (byte)'<' && b != (byte)'>' && b != (byte)'"' && b != (byte)'|' && b != (byte)'?' && b != (byte)'*';
+        }
+
+        static bool IsPathChar(char c)
+        {
+            if (c < 0x20 || c == 0x7F) return false;
+            return c != '<' && c != '>' && c != '"' && c != '|' && c != '?' && c != '*';
+        }
+
+        static void ExtractPaths(byte[] data, SeedMemory info)
+        {
+            int n = data.Length;
+            for (int i = 0; i < n; i++)
+            {
+                byte b = data[i];
+                if (b != (byte)'x' && b != (byte)'X') continue;
+                if (MatchAt(data, i, AsciiNeedle))
+                {
+                    // 只取与 needle 连续的可打印路径片段，避免把相邻的两段内存拼成假路径
+                    int lo = i;
+                    while (lo > 0 && i - lo < 600 && IsPathByte(data[lo - 1])) lo--;
+                    int hi = i + AsciiNeedle.Length;
+                    while (hi < n && hi - i < 800 && IsPathByte(data[hi])) hi++;
+                    // 找到盘符起点，保证中文路径按 ANSI 正确解码
+                    int start = lo;
+                    for (int p = i - 3; p >= lo; p--)
+                    {
+                        byte c0 = data[p], c1 = data[p + 1], c2 = data[p + 2];
+                        if (((c0 >= (byte)'A' && c0 <= (byte)'Z') || (c0 >= (byte)'a' && c0 <= (byte)'z')) && c1 == (byte)':' && c2 == (byte)'\\')
+                        {
+                            start = p;
+                            break;
+                        }
+                    }
+                    string s = Encoding.Default.GetString(data, start, hi - start);
+                    if (s.IndexOf("xwechat_files", StringComparison.OrdinalIgnoreCase) >= 0) CheckPathString(s, info);
+                }
+                else if (MatchAt(data, i, WideNeedle))
+                {
+                    // UTF-16LE：needle 起点必须与 2 字节对齐
+                    int lo = i;
+                    while (lo >= 2 && i - lo < 1200)
+                    {
+                        char c = (char)(data[lo - 2] | (data[lo - 1] << 8));
+                        if (!IsPathChar(c)) break;
+                        lo -= 2;
+                    }
+                    int hi = i + WideNeedle.Length;
+                    while (hi + 1 < n && hi - i < 1600)
+                    {
+                        char c = (char)(data[hi] | (data[hi + 1] << 8));
+                        if (!IsPathChar(c)) break;
+                        hi += 2;
+                    }
+                    string s = Encoding.Unicode.GetString(data, lo, hi - lo);
+                    if (s.IndexOf("xwechat_files", StringComparison.OrdinalIgnoreCase) >= 0) CheckPathString(s, info);
+                }
+            }
+        }
+
+        static void CheckPathString(string s, SeedMemory info)
+        {
+            try
+            {
+                foreach (Match m in PathRegex.Matches(s))
+                {
+                    string root = m.Groups[1].Value.Replace('/', '\\').TrimEnd('\\');
+                    if (root.Length == 0) continue;
+                    info.Roots.Add(root);
+                    if (m.Groups[2].Success)
+                    {
+                        string acc = root + "\\" + m.Groups[2].Value;
+                        int n;
+                        info.AccountRefs.TryGetValue(acc, out n);
+                        info.AccountRefs[acc] = n + 1;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        static bool LooksLikeAccountDir(string dir)
+        {
+            if (!Directory.Exists(dir)) return false;
+            // 微信 4.x 账号目录特征（3.x 的 FileStorage/Msg 不算）
+            if (Directory.Exists(Path.Combine(dir, "db_storage"))) return true;
+            if (Directory.Exists(Path.Combine(dir, "business"))) return true;
+            if (Directory.Exists(Path.Combine(dir, "msg"))) return true;
+            return false;
+        }
+
+        static DateTime AccountMtime(string dir)
+        {
+            DateTime best = DateTime.MinValue;
+            try
+            {
+                string db = Path.Combine(dir, "db_storage", "emoticon", "emoticon.db");
+                if (File.Exists(db)) best = File.GetLastWriteTime(db);
+                string dbDir = Path.Combine(dir, "db_storage");
+                if (best == DateTime.MinValue && Directory.Exists(dbDir))
+                    best = Directory.GetLastWriteTime(dbDir);
+            }
+            catch { }
+            return best;
+        }
+
+        static List<AccountCandidate> BuildAccountCandidates(SeedMemory mem)
+        {
+            var map = new Dictionary<string, AccountCandidate>(StringComparer.OrdinalIgnoreCase);
+
+            Action<string, bool, int> add = delegate(string dir, bool referenced, int refCount)
+            {
+                try
+                {
+                    if (!LooksLikeAccountDir(dir)) return;
+                    string full = Path.GetFullPath(dir).TrimEnd('\\');
+                    AccountCandidate c;
+                    if (!map.TryGetValue(full, out c))
+                    {
+                        c = new AccountCandidate();
+                        c.Dir = full;
+                        c.Name = Path.GetFileName(full);
+                        c.Mtime = AccountMtime(full);
+                        map[full] = c;
+                    }
+                    if (referenced)
+                    {
+                        c.Referenced = true;
+                        if (refCount > c.RefCount) c.RefCount = refCount;
+                    }
+                }
+                catch { }
+            };
+
+            // 1) 微信进程内存里出现过的账号目录（当前登录账号的路径一定在里面）
+            foreach (var kv in mem.AccountRefs) add(kv.Key, true, kv.Value);
+
+            // 2) 默认目录 + 内存里出现过的 xwechat_files 根目录（支持自定义保存位置）
+            var roots = new List<string>();
+            foreach (var r in mem.Roots) roots.Add(r);
+            string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            roots.Add(Path.Combine(docs, "xwechat_files"));
+            var seenRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string root in roots)
+            {
+                string nr;
+                try { nr = Path.GetFullPath(root).TrimEnd('\\'); }
+                catch { continue; }
+                if (!seenRoots.Add(nr)) continue;
+                if (!Directory.Exists(nr)) continue;
+                try
+                {
+                    foreach (string dir in Directory.GetDirectories(nr, "wxid_*"))
+                    {
+                        string full = Path.GetFullPath(dir).TrimEnd('\\');
+                        add(dir, mem.AccountRefs.ContainsKey(full), 0);
+                    }
+                }
+                catch { }
+            }
+
+            var list = new List<AccountCandidate>(map.Values);
+            list.Sort(delegate(AccountCandidate a, AccountCandidate b)
+            {
+                if (a.Referenced != b.Referenced) return a.Referenced ? -1 : 1;
+                int c = b.RefCount.CompareTo(a.RefCount);
+                if (c != 0) return c;
+                c = b.Mtime.CompareTo(a.Mtime);
+                if (c != 0) return c;
+                return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+            });
+            return list;
+        }
+
+        static List<byte[]> CollectSamples(string emoRoot)
+        {
+            var files = new List<string>();
+            foreach (string sub in new string[] { "PersistStore", "Persist", "Thumb", "ThumbStore" })
+            {
+                string d = Path.Combine(emoRoot, sub);
+                if (!Directory.Exists(d)) continue;
+                try { files.AddRange(Directory.GetFiles(d, "*", SearchOption.AllDirectories)); }
+                catch { }
+            }
+            var candidates = new List<KeyValuePair<long, string>>();
+            foreach (string f in files)
+            {
+                try
+                {
+                    if (f.EndsWith(".icon", StringComparison.OrdinalIgnoreCase)) continue;
+                    var fi = new FileInfo(f);
+                    if (fi.Length < 64) continue;
+                    candidates.Add(new KeyValuePair<long, string>(fi.Length, f));
+                }
+                catch { }
+            }
+            candidates.Sort(delegate(KeyValuePair<long, string> a, KeyValuePair<long, string> b) { return a.Key.CompareTo(b.Key); });
+            var samples = new List<byte[]>();
+            foreach (var kv in candidates)
+            {
+                try
+                {
+                    samples.Add(File.ReadAllBytes(kv.Value));
+                    if (samples.Count >= 6) break;
+                }
+                catch { }
+            }
+            return samples;
+        }
+
+        static byte[] FindEmojiKeyFromSeeds(IEnumerable<string> seeds, List<byte[]> samples, string wxid)
+        {
+            if (samples.Count == 0) return null;
+            int need = Math.Min(2, samples.Count);
+            foreach (string seed in seeds)
+            {
+                byte[] key = DeriveEmojiKey(seed, wxid);
+                int hits = 0;
+                foreach (byte[] s in samples)
+                {
+                    if (FirstBlockOk(s, key))
+                    {
+                        hits++;
+                        if (hits >= need) return key;
+                    }
+                }
             }
             return null;
+        }
+
+        static string[] WxidVariants(string dir)
+        {
+            var list = new List<string>();
+            var set = new HashSet<string>(StringComparer.Ordinal);
+            Action<string> add = delegate(string s)
+            {
+                if (!string.IsNullOrEmpty(s) && set.Add(s)) list.Add(s);
+            };
+            // 常见形式：目录名去掉末尾 _xxxx 就是密钥里使用的 wxid
+            add(System.Text.RegularExpressions.Regex.Replace(dir, "_[0-9a-fA-F]{4}$", ""));
+            add(System.Text.RegularExpressions.Regex.Replace(dir, "_[0-9A-Za-z]{2,8}$", ""));
+            add(dir);
+            return list.ToArray();
         }
 
         static byte[] DeriveEmojiKey(string seed, string wxid)
@@ -1909,6 +2232,7 @@ namespace WeChatEmojiLite
         ProgressBar _progress;
         Panel _bottom;
         List<PackCard> _cards = new List<PackCard>();
+        Label _emptyLabel;
         ScanResult _result;
         string _outputDir;
         bool _scanning;
@@ -2155,6 +2479,7 @@ namespace WeChatEmojiLite
             _status.Text = "正在读取微信表情…";
             foreach (var c in _cards) c.Dispose();
             _cards.Clear();
+            _emptyLabel = null;
             _flow.Controls.Clear();
             _flow.Refresh();
 
@@ -2184,6 +2509,27 @@ namespace WeChatEmojiLite
         {
             _scanning = false;
             _result = result;
+            if (result.Packs.Count == 0)
+            {
+                _status.Text = string.Format("已检测到微信账号 {0}，但还没有可导出的表情", result.Account);
+                _exportBtn.Enabled = false;
+                _progress.Visible = false;
+                var lbl = new Label();
+                lbl.AutoSize = false;
+                lbl.TextAlign = ContentAlignment.MiddleCenter;
+                lbl.ForeColor = Color.FromArgb(120, 120, 120);
+                lbl.BackColor = Color.Transparent;
+                lbl.Font = new Font("Microsoft YaHei UI", 10f);
+                lbl.Text = string.IsNullOrEmpty(result.Notice)
+                    ? "已检测到微信账号，但本机还没有可导出的表情缓存。\n请先在微信里打开表情面板或使用一次表情，然后点“刷新”。"
+                    : result.Notice;
+                lbl.Size = new Size(Math.Max(320, _flow.ClientSize.Width - 80), 140);
+                lbl.Margin = new Padding(0, 30, 0, 0);
+                _emptyLabel = lbl;
+                _flow.Controls.Add(lbl);
+                UpdateCounts();
+                return;
+            }
             foreach (var pack in result.Packs)
             {
                 var card = new PackCard(pack, this);
@@ -2207,7 +2553,13 @@ namespace WeChatEmojiLite
             _scanning = false;
             _status.Text = "读取失败";
             _exportBtn.Enabled = false;
-            MessageBox.Show(this, message, "微信表情导出", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            try
+            {
+                string log = Path.Combine(Path.GetTempPath(), "wechat-emoji-lite.log");
+                File.AppendAllText(log, string.Format("[{0}] {1}{2}", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), message.Replace("\r", "").Replace("\n", " | "), Environment.NewLine), Encoding.UTF8);
+            }
+            catch { }
+            MessageBox.Show(this, message + "\n\n（诊断信息已记录到 %TEMP%\\wechat-emoji-lite.log）", "微信表情导出", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
         void ResizeCards()
@@ -2215,6 +2567,7 @@ namespace WeChatEmojiLite
             int width = _flow.ClientSize.Width - _flow.Padding.Horizontal - 22;
             if (width < 300) width = 300;
             foreach (var c in _cards) c.Width = width;
+            if (_emptyLabel != null) _emptyLabel.Width = Math.Max(320, _flow.ClientSize.Width - 80);
         }
 
         void ApplyFilter()

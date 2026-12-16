@@ -1,11 +1,11 @@
 # 微信表情导出 · 轻量版
 
 > 从本机微信里读取商店表情合集和“我的表情”，按名字分类、一键导出。
-> **整个软件只有一个 53 KB 的 exe，不联网、不安装运行库、不需要 Python / Node / 数据库。**
+> **整个软件只有一个约 60 KB 的 exe，不联网、不安装运行库、不需要 Python / Node / 数据库。**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?logo=windows)](https://github.com/N0tsLabs/wechat-emoji-lite)
-[![Size](https://img.shields.io/badge/size-53%20KB-brightgreen)](https://github.com/N0tsLabs/wechat-emoji-lite/releases/latest)
+[![Size](https://img.shields.io/badge/size-60%20KB-brightgreen)](https://github.com/N0tsLabs/wechat-emoji-lite/releases/latest)
 [![.NET](https://img.shields.io/badge/.NET%20Framework-4.8-512BD4)](https://dotnet.microsoft.com/)
 
 <img src="docs/screenshot-main.png" width="720" alt="主界面">
@@ -87,30 +87,36 @@ build.bat
 
 ## 🔍 工作原理（微信 4.x）
 
-1. 定位当前账号的数据目录：
-   `%USERPROFILE%\Documents\xwechat_files\wxid_*\business\emoticon`
-2. 从 `Weixin.exe` 进程内存中提取账号级 `seed`，派生表情文件密钥：
-   `key = md5(seed + wxid + "EMOTICON")`
-3. 从 `Weixin.exe` 内存中扫描 WCDB `Config.Cipher` 对象，还原并校验 `emoticon.db` 的 SQLCipher 密钥。
-4. 用 Windows 自带的 `winsqlite3.dll` 读取：
+1. 检测 `Weixin.exe` 进程（微信 3.x 不支持，会给出明确提示）。
+2. 读取微信进程内存，收集：
+   - 当前登录账号的数据路径（支持 `xwechat_files` 在自定义位置）；
+   - 账号级 `seed`。
+   同时结合默认目录 `%USERPROFILE%\Documents\xwechat_files` 枚举所有候选账号。
+3. **锁定当前登录账号**：用每个候选账号的表情文件去验证内存里的 `seed`。
+   能通过验证的才是当前登录账号；不再依赖目录修改时间或文件大小去猜，也不会被同机其它账号干扰。
+4. 派生表情文件密钥：`key = md5(seed + wxid + "EMOTICON")`。
+5. 从 `Weixin.exe` 内存中扫描 WCDB `Config.Cipher` 对象，还原并校验 `emoticon.db` 的 SQLCipher 密钥。
+6. 用 Windows 自带的 `winsqlite3.dll` 读取：
    - `kStoreEmoticonPackageTable`（合集名）
    - `kStoreEmoticonFilesTable`（合集内表情与顺序）
    - `kStoreEmoticonCaptionsTable`（每个表情的名字）
    - `kFavEmoticonOrderTable` / `kNonStoreEmoticonTable`（我的表情）
-5. 解密 `PersistStore` 容器，按图片结构切分，用 md5 与数据库记录匹配，按名字导出。
-6. 可选：用 ffmpeg 将 `wxgf`（微信 HEVC 动图）转换为 GIF / PNG。
+7. 解密 `PersistStore` 容器，按图片结构切分，用 md5 与数据库记录匹配，按名字导出。
+8. 可选：用 ffmpeg 将 `wxgf`（微信 HEVC 动图）转换为 GIF / PNG。
 
 ## ⚠️ 说明与限制
 
-- 只读取**当前登录账号**；切换账号后点“刷新”即可。
+- 只读取**当前登录账号**；切换账号后点“刷新”即可。同机其它账号不会被误选。
 - 只显示**本机已经缓存**的表情包。某个合集没下载过，先在微信里打开一次，再刷新。
+- 新登录、还没用过表情的账号：会显示“已检测到账号，但还没有可导出的表情缓存”，而不是误报“检测不到”。
 - “我的表情”里可能包含你曾经保存过的零散商店表情；程序会自动跳过已归入合集的重复项。
+- 仅支持微信 4.x（`Weixin.exe`）。微信 3.x（`WeChat.exe`）会明确提示不支持。
 - `wxgf` 转码需要 ffmpeg，程序会自动查找：
   - 程序同目录的 `ffmpeg.exe`
   - 系统 `PATH`
   - `%USERPROFILE%\.vscode\extensions\*\bin\ffmpeg.exe`
   找不到时保留 `.wxgf` 原文件，并在状态栏提示。
-- 微信版本更新可能改变内存结构，导致密钥读取失败；欢迎提 Issue。
+- 微信版本更新可能改变内存结构，导致密钥读取失败；错误信息会带上微信版本号，欢迎提 Issue。
 - 需要读取微信进程内存，个别安全软件可能提示，请允许或加入白名单。
 - 如果微信以管理员身份运行，本程序也需要“以管理员身份运行”。
 
@@ -119,9 +125,27 @@ build.bat
 **打开没有反应 / 提示缺少 .NET？**
 Windows 10/11 默认自带 .NET Framework 4.8。极少数精简系统需要手动安装。
 
-**读取失败：未能提取密钥**
+**提示“没有检测到正在运行的微信”**
+确认微信已经打开，并且任务管理器里是 `Weixin.exe`（微信 4.x）。
+如果只看到 `WeChat.exe`，那是微信 3.x，本工具暂不支持。
+
+**提示“检测到旧版微信 3.x”**
+本工具只支持微信 4.x。请升级微信后再使用。
+
+**提示“已检测到微信正在运行，但没有找到账号数据目录” / 检测不到登录**
+- 确认已经完成登录，不是停在扫码/登录界面。
+- 登录后至少打开一次聊天窗口，再点“刷新”。
+- 本工具会从微信进程内存中读取当前账号的 `xwechat_files` 路径，所以微信文件放在 D 盘等自定义位置也可以。
+- 首次登录、还没打开过任何聊天时，可能暂时读不到路径，稍等几秒重新“刷新”。
+
+**提示“已检测到微信账号，但本机还没有可导出的表情缓存”**
+说明登录检测成功，只是还没有本地表情。在微信里打开一次表情面板或用一下表情，再点“刷新”。
+
+**提示“未能提取表情密钥” / “未能解密表情数据库”**
 - 确认微信已登录，且不是刚启动（等几秒再点“刷新”）。
 - 如果微信是管理员启动的，右键程序 → 以管理员身份运行。
+- 错误弹窗里会显示微信版本号；如果刚升级过微信，可能是新版本暂不兼容，欢迎带版本号反馈。
+- 详细诊断会写入 `%TEMP%\wechat-emoji-lite.log`，反馈问题时可以一起附上。
 
 **为什么只有部分合集？**
 微信只把打开过/使用过的表情包缓存到本机。在微信表情面板里点开对应合集，再刷新。
@@ -131,6 +155,20 @@ Windows 10/11 默认自带 .NET Framework 4.8。极少数精简系统需要手�
 
 **导出的表情有重复？**
 合集和“我的表情”是两个独立分类；如果你在两边都选，会出现同一张图。再导出会直接覆盖同名文件。
+
+## 📝 更新日志
+
+### v1.0.1
+- **重写账号识别与登录检测**：不再按目录修改时间猜账号，而是从微信进程内存获取当前登录账号路径，并用 `seed` 验证候选账号。
+- **支持自定义数据目录**：微信文件不在 `文档\xwechat_files`（例如放在 D 盘）也能从进程内存路径发现。
+- **多账号不再误锁**：同一台电脑登录过多个账号时，自动锁定当前登录的那个。
+- 新登录、尚无表情缓存的账号会显示明确提示，不再报“未检测到”。
+- 错误提示区分：未运行微信 / 微信 3.x / 权限不足 / 未登录 / 没有表情缓存 / 版本不兼容。
+- 错误信息附带微信版本号，并写入 `%TEMP%\wechat-emoji-lite.log` 方便反馈。
+- 优化内存扫描速度，启动读取约 5～10 秒。
+
+### v1.0.0
+- 首个版本：商店合集与“我的表情”读取、搜索、勾选、分类导出、重复覆盖。
 
 ## 🔒 隐私
 
